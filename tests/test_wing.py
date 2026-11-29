@@ -123,6 +123,19 @@ def test_land_flag_after_take_off_lands(tmp_path):
     assert hexes(fake) == ["0a", "10", "1b 02 00 00 00 00", "11", "11", "11"]
 
 
+def test_land_flag_during_calibration_refuses_take_off(tmp_path):
+    flag = tmp_path / "LAND_NOW"
+
+    def hook(_, payload):
+        if payload == wing.calibrate_msg():
+            flag.touch()
+
+    fake = FakeRemote(**LINKED, on_command=hook)
+    with pytest.raises(SafetyError, match="LAND_NOW"):
+        flight(fake, tmp_path).fly(MOVES)
+    assert wing.takeoff_msg() not in fake.commands and flag.exists()
+
+
 def test_tilt_over_30_degrees_lands(tmp_path):
     def hook(f, payload):
         if payload == wing.height_msg(80):
@@ -205,6 +218,16 @@ def test_cli_go_flies_the_plan(cli_env, capsys, tmp_path):
     assert hexes(box["fake"])[:2] == ["0a", "10"] and hexes(box["fake"])[-3:] == ["11", "11", "11"]
     assert "Готово" in capsys.readouterr().out
     assert list((tmp_path / "flight_logs").glob("wing_*.txt"))          # the flight log is written
+
+
+def test_cli_go_refuses_land_flag(cli_env, capsys, tmp_path):
+    box, flag = cli_env
+    land_flag = tmp_path / "LAND_NOW"
+    land_flag.touch()
+    assert cli.main(["wing-fly", "--go", "--land-flag", flag]) == 1
+    assert box["fake"].commands == []
+    assert land_flag.exists()
+    assert "удалите его, если посадка больше не нужна, и повторите" in capsys.readouterr().out
 
 
 def test_cli_refuses_a_bad_plan_before_touching_the_remote(cli_env, capsys):

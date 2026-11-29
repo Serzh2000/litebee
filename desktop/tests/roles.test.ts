@@ -77,21 +77,28 @@ describe('assignRole', () => {
 })
 
 describe('missionsReady', () => {
-  const ok = (role: number) => ({ ok: true, message: '', role })
+  const ok = (role: number, revision = 1) => ({ ok: true, message: '', role, revision })
   it('needs every drone with a number to hold the program of that number', () => {
-    expect(missionsReady(['a', 'b'], { a: 1, b: 2 }, { a: ok(1), b: ok(2) }, new Set(['a', 'b']))).toBe(true)
-    expect(missionsReady(['a', 'b'], { a: 1, b: 2 }, { a: ok(1) }, new Set(['a']))).toBe(false)
+    expect(missionsReady(['a', 'b'], { a: 1, b: 2 }, { a: ok(1), b: ok(2) }, new Set(['a', 'b']), 1)).toBe(true)
+    expect(missionsReady(['a', 'b'], { a: 1, b: 2 }, { a: ok(1) }, new Set(['a']), 1)).toBe(false)
   })
   it('wants a new upload after the number of a drone changed', () => {
     // two drones swapped numbers after the upload: each holds the other's program
-    expect(missionsReady(['a', 'b'], { a: 2, b: 1 }, { a: ok(1), b: ok(2) }, new Set(['a', 'b']))).toBe(false)
+    expect(missionsReady(['a', 'b'], { a: 2, b: 1 }, { a: ok(1), b: ok(2) }, new Set(['a', 'b']), 1)).toBe(false)
   })
   it('wants a new upload when the program is no longer on board', () => {
-    expect(missionsReady(['a'], { a: 1 }, { a: ok(1) }, new Set())).toBe(false)
+    expect(missionsReady(['a'], { a: 1 }, { a: ok(1) }, new Set(), 1)).toBe(false)
+  })
+  it('requires each upload to belong to the current show revision', () => {
+    const ips = ['a', 'b']
+    const roles = { a: 1, b: 2 }
+    const onBoard = new Set(ips)
+    expect(missionsReady(ips, roles, { a: ok(1, 2), b: ok(2, 1) }, onBoard, 2)).toBe(false)
+    expect(missionsReady(ips, roles, { a: ok(1, 2), b: ok(2, 2) }, onBoard, 2)).toBe(true)
   })
   it('leaves drones without a number out, but needs at least one', () => {
-    expect(missionsReady(['a', 'b'], { a: 1, b: null }, { a: ok(1) }, new Set(['a']))).toBe(true)
-    expect(missionsReady(['a'], { a: null }, {}, new Set())).toBe(false)
+    expect(missionsReady(['a', 'b'], { a: 1, b: null }, { a: ok(1) }, new Set(['a']), 1)).toBe(true)
+    expect(missionsReady(['a'], { a: null }, {}, new Set(), 1)).toBe(false)
   })
 })
 

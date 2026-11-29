@@ -87,13 +87,16 @@ export interface Upload {
   ok: boolean
   message: string
   role?: number | null
+  revision: number
 }
 
 /**
  * Every drone with a number holds the program of that number: uploaded fine, still on board, and the number has not
- * changed since (a new number needs its own program).
+ * changed since. An upload also belongs to one revision of the show.
  */
-export function missionsReady(ips: string[], roles: Record<string, number | null>, uploads: Record<string, Upload>, onBoard: Set<string>): boolean {
+export function missionsReady(ips: string[], roles: Record<string, number | null>, uploads: Record<string, Upload>, onBoard: Set<string>, revision: number): boolean {
   const flying = ips.filter((ip) => roles[ip])
-  return flying.length > 0 && flying.every((ip) => uploads[ip]?.ok === true && uploads[ip].role === roles[ip] && onBoard.has(ip))
+  return flying.length > 0 && flying.every((ip) =>
+    uploads[ip]?.ok === true && uploads[ip].role === roles[ip] && uploads[ip].revision === revision && onBoard.has(ip),
+  )
 }

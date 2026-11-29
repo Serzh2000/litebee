@@ -1,6 +1,8 @@
 /// <reference lib="webworker" />
 import { loadPyodide, type PyodideInterface } from 'pyodide'
-// The DSL is the one the Python app uses: these three files of the repository run here unchanged.
+import type { WorkerRequest, WorkerResponse } from './runShow'
+// The show DSL and its dependencies run here unchanged.
+import buzzerPy from '../../../../../litebee/buzzer.py?raw'
 import missionPy from '../../../../../litebee/mission.py?raw'
 import protocolPy from '../../../../../litebee/protocol.py?raw'
 import showPy from '../../../../../litebee/show.py?raw'
@@ -42,41 +44,44 @@ def run(source, filename):
     return json.dumps({"ok": {"name": str(show.name), "drones": drones}}, default=str)
 `
 
-let ready: Promise<PyodideInterface> | null = null
-
-function boot(indexURL: string): Promise<PyodideInterface> {
-  ready ??= (async () => {
-    const py = await loadPyodide({ indexURL })
-    py.FS.mkdir('/litebee')
-    py.FS.writeFile('/litebee/__init__.py', '"""The DSL part of litebee, for the show editor."""\n')
-    py.FS.writeFile('/litebee/protocol.py', protocolPy)
-    py.FS.writeFile('/litebee/mission.py', missionPy)
-    py.FS.writeFile('/litebee/show.py', showPy)
-    py.runPython("import sys; sys.path.insert(0, '/')")
-    py.runPython(RUNNER)
-    return py
-  })()
-  return ready
+async function boot(indexURL: string): Promise<PyodideInterface> {
+  const py = await loadPyodide({ indexURL })
+  py.FS.mkdir('/litebee')
+  py.FS.writeFile('/litebee/__init__.py', 'from .show import Drone, Show\n')
+  py.FS.writeFile('/litebee/protocol.py', protocolPy)
+  py.FS.writeFile('/litebee/mission.py', missionPy)
+  py.FS.writeFile('/litebee/show.py', showPy)
+  py.FS.writeFile('/litebee/buzzer.py', buzzerPy)
+  py.runPython("import sys; sys.path.insert(0, '/')")
+  py.runPython(RUNNER)
+  return py
 }
 
-interface Request {
-  id: number
-  indexURL: string
-  source: string
-  filename: string
-}
+let py: PyodideInterface | null = null
 
-self.onmessage = async (e: MessageEvent<Request>) => {
-  const { id, indexURL, source, filename } = e.data
+self.onmessage = async ({ data }: MessageEvent<WorkerRequest>) => {
+  if (data.type === 'init') {
+    try {
+      py = await boot(data.indexURL)
+      self.postMessage({ type: 'ready' } satisfies WorkerResponse)
+    } catch (err) {
+      self.postMessage({ type: 'init-error', error: err instanceof Error ? err.message : String(err) } satisfies WorkerResponse)
+    }
+    return
+  }
+
+  if (!py) return
+  const { id, source, filename } = data
   try {
-    const py = await boot(indexURL)
     const run = py.globals.get('run')
     const text = run(source, filename) as string
     run.destroy()
-    self.postMessage({ id, result: JSON.parse(text) })
+    self.postMessage({ type: 'result', id, result: JSON.parse(text) } satisfies WorkerResponse)
   } catch (err) {
-    self.postMessage({ id, result: { error: `Внутренняя ошибка Python: ${err instanceof Error ? err.message : String(err)}`, line: null } })
+    self.postMessage({
+      type: 'result',
+      id,
+      result: { error: `Внутренняя ошибка Python: ${err instanceof Error ? err.message : String(err)}`, line: null },
+    } satisfies WorkerResponse)
   }
 }
-
-self.postMessage({ id: 0, ready: true })

@@ -14,7 +14,7 @@ from .link import Link
 from .loader import ShowLoadError, load_show
 from .mission import (COLORS, DEFAULT_MAX_HEIGHT_CM, HARD_MAX_HEIGHT_CM, MAX_HOVER_S, MIN_TAKEOFF_CM, hop_mission,
                       resolve_max_height, rgb_mission)
-from .safety import MIN_VOLTS, SafetyError, check_show
+from .safety import MIN_VOLTS, SafetyError, check_land_flag, check_show
 
 LAND_FLAG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "LAND_NOW")
 
@@ -140,8 +140,8 @@ def _run(args, mission, go, hold=None):
         ip = args.drone[0]
         log(f"Ждём дрон {ip} ...")
         link.wait_for(ip, 30)
-        if os.path.exists(args.land_flag):
-            os.remove(args.land_flag)
+        if go:
+            check_land_flag(args.land_flag)
         run_mission(link, ip, mission, go=go, min_volts=getattr(args, "min_volts", MIN_VOLTS),
                     max_height_cm=getattr(args, "max_height", None), hold=hold, land_flag=args.land_flag, log=log)
     except (SafetyError, MissionRejected, TimeoutError) as e:
@@ -311,8 +311,7 @@ def cmd_wing_fly(args):
                 flight.preflight()
                 print(f"[wing] проверки пройдены. План: взлёт; {plan}; посадка. Команды НЕ отправлены (нужен --go)")
                 return 0
-            if os.path.exists(args.land_flag):
-                os.remove(args.land_flag)
+            check_land_flag(args.land_flag)
             print(f"[wing] ПОЛЁТ: калибровка, взлёт; {plan}; посадка. Остановить: Ctrl+C или файл {args.land_flag}")
             flight.fly(moves)
         except (SafetyError, wing.FlightAbort, remote.RemoteError) as e:

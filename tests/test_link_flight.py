@@ -86,6 +86,23 @@ def test_hop_go_runs_and_lands(rig):
     assert len(drone.starts) == 1 and drone.lands >= 3
 
 
+def test_land_flag_after_upload_refuses_start(rig, tmp_path, monkeypatch):
+    from litebee import flight
+
+    link, drone, _ = rig
+    flag = tmp_path / "LAND_NOW"
+
+    def upload_with_flag(*args):
+        checksum = upload_mission(*args)
+        flag.touch()
+        return checksum
+
+    monkeypatch.setattr(flight, "upload_mission", upload_with_flag)
+    with pytest.raises(SafetyError, match="LAND_NOW"):
+        run_mission(link, HOST, hop_mission(100, 3), go=True, land_flag=str(flag), timing=FAST, log=quiet)
+    assert drone.checksum == 8 and drone.starts == [] and flag.exists()
+
+
 def test_start_requires_arm(rig):
     link, drone, _ = rig
     conn = link.get(HOST)

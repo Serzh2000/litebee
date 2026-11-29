@@ -1,4 +1,5 @@
 """Limits and checks before anything can fly. User-facing messages are Russian."""
+import os
 from dataclasses import dataclass
 from math import dist
 from typing import Iterable, List, Optional
@@ -23,6 +24,11 @@ NO_FIX_MESSAGE = ("У дрона нет позиции по коврику. По
 
 class SafetyError(Exception):
     """A safety rule forbids the requested action."""
+
+
+def check_land_flag(path: Optional[str]) -> None:
+    if path and os.path.exists(path):
+        raise SafetyError(f"Есть файл {path}: удалите его, если посадка больше не нужна, и повторите")
 
 
 @dataclass

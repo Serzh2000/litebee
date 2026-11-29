@@ -112,27 +112,31 @@ const allow = (on: boolean) => {
   link.allowed = on
   saveAllowed(allowFile(), on)
 }
-ipcMain.handle('link:allow', async (_e, on: boolean) => {
+let changingLink = Promise.resolve()
+let quitting = false
+const changeLink = (change: () => Promise<void>) => {
+  const next = changingLink.then(() => quitting ? undefined : change())
+  changingLink = next.catch(() => undefined)
+  return next.then(() => link.state())
+}
+ipcMain.handle('link:allow', (_e, on: boolean) => changeLink(async () => {
   allow(on)
-  if (!on) link.stop()
+  if (!on) await link.shutdown()
   else {
     // on the drone network the link starts by itself, as LiteBee Go does; elsewhere the person picks the adapter
     const drones = adapters().find((a) => a.ip.startsWith('192.168.13.'))
     if (drones) await link.start(drones.ip)
   }
-  return link.state()
-})
-ipcMain.handle('link:start', async (_e, pcIp: string) => {
-  if (!adapters().some((a) => a.ip === pcIp)) return link.state()
+}))
+ipcMain.handle('link:start', (_e, pcIp: string) => changeLink(async () => {
+  if (!adapters().some((a) => a.ip === pcIp)) return
   allow(true)
   await link.start(pcIp)
-  return link.state()
-})
-ipcMain.handle('link:stop', () => {
+}))
+ipcMain.handle('link:stop', () => changeLink(async () => {
   allow(false)
-  link.stop()
-  return link.state()
-})
+  await link.shutdown()
+}))
 ipcMain.handle('link:upload', (_e, args: { ip: string; steps: Step[]; maxHeightCm: number }) =>
   link.upload(args.ip, args.steps, args.maxHeightCm),
 )
@@ -148,7 +152,12 @@ ipcMain.handle('link:forget', () => {
   return link.state()
 })
 ipcMain.handle('link:emergency', () => link.emergencyLand())
-app.on('before-quit', () => link.stop())
+app.on('before-quit', (event) => {
+  event.preventDefault()
+  if (quitting) return
+  quitting = true
+  void changingLink.then(() => link.shutdown()).finally(() => app.exit(0))
+})
 
 // The built page is served from app://litebee/, not file://: the Python runtime (WebAssembly in a worker) needs fetch.
 protocol.registerSchemesAsPrivileged([
@@ -167,7 +176,7 @@ app.whenReady().then(() => {
   // LiteBee Go does; elsewhere the person picks the adapter. Otherwise nothing is sent to the network.
   link.allowed = loadAllowed(allowFile())
   const drones = adapters().find((a) => a.ip.startsWith('192.168.13.'))
-  if (link.allowed && drones && !SHOT) void link.start(drones.ip)
+  if (link.allowed && drones && !SHOT) void changeLink(() => link.start(drones.ip))
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })

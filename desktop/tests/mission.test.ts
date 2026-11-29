@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { compileDrone, firstLegProblem, missionChecksum, missionFrames, missionMaxHeight, missionMaxHover, unprovenSteps, swappedStarts, UploadUnsupported, uploadProblems } from '@core/mission'
+import { compileDrone, crowdedStarts, firstLegProblem, missionChecksum, missionFrames, missionMaxHeight, missionMaxHover, unprovenSteps, swappedStarts, UploadUnsupported, uploadProblems } from '@core/mission'
 import type { Step } from '@core/show'
 import square from '../shows/quarter_square.json'
 import dream from '../shows/my_dream.json'
@@ -108,6 +108,25 @@ describe('the start on the real mat', () => {
       { ip: 'b', x: 40, y: 40, firstCell: 16 },
       { ip: 'c', x: 40, y: 40, firstCell: null },
     ])).toEqual([])
+  })
+})
+
+describe('crowded starts', () => {
+  const a = { ip: 'a', x: 60, y: 40, firstCell: 13 }
+  const b = { ip: 'b', x: 100, y: 40, firstCell: 15 }
+
+  it('names each crowded pair once, with its actual distance', () => {
+    expect(crowdedStarts([a, b])).toEqual(['Дроны a и b стоят слишком близко: 40.0 см. Разведите дроны по своим клеткам'])
+  })
+
+  it('allows 60 cm of separation and plans with closer cells', () => {
+    expect(crowdedStarts([a, { ...b, x: 120 }])).toEqual([])
+    expect(crowdedStarts([a, { ...b, firstCell: 14 }])).toEqual([])
+  })
+
+  it('requires a position and a planned start for each drone', () => {
+    expect(crowdedStarts([a, { ...b, x: 0, y: 0 }])).toEqual([])
+    expect(crowdedStarts([a, { ...b, firstCell: null }])).toEqual([])
   })
 })
 

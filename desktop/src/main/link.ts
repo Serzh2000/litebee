@@ -1,10 +1,12 @@
-import type { LaunchDrone, LaunchInfo } from './confirm'
+import type { LaunchInfo } from './confirm'
 import { createSocket, type Socket } from 'node:dgram'
 import { createServer, type Server, type Socket as TcpSocket } from 'node:net'
 import { networkInterfaces } from 'node:os'
+import { setTimeout as wait } from 'node:timers/promises'
 import {
   clearMissionFrame,
   compileDrone,
+  crowdedStarts,
   firstMoveCell,
   swappedStarts,
   type Mission,
@@ -75,9 +77,20 @@ interface Conn {
   sock: TcpSocket
   telemetry: Telemetry | null
   lastRx: number
+  telemetryCount: number
+  uploading: boolean
   lost: boolean
   beat: ReturnType<typeof setInterval>
 }
+
+interface LaunchTarget {
+  conn: Conn
+  mission: Mission
+  telemetry: Telemetry
+  firstCell: number | null
+}
+
+const TELEMETRY_MAX_AGE_MS = 3000
 
 export interface UploadResult {
   ok: boolean
@@ -102,7 +115,7 @@ export function adapters(): Adapter[] {
 /**
  * Listens to drones the way LiteBee Go does: announces the PC address by UDP (once a second) with a time sync (ten
  * times a second), accepts the drone's TCP connection, answers with the pilot callback, then heartbeats every 50 ms and
- * keeps the latest telemetry of each drone. The only frame it ever sends besides those is the emergency landing.
+ * keeps the latest telemetry of each drone. It also uploads, launches, and lands missions on request.
  */
 export class Link {
   private pcIp: string | null = null
@@ -114,6 +127,9 @@ export class Link {
   private conns = new Map<string, Conn>()
   /** the mission that is on board each drone, as it was uploaded */
   private loaded = new Map<string, Mission>()
+  private pendingLand = new Set<string>()
+  private generation = 0
+  private shuttingDown: Promise<void> | null = null
   /** the person allowed polling the drones; the link is only ever started while this is on (see main/index.ts) */
   allowed = false
   private armed = false
@@ -121,7 +137,7 @@ export class Link {
   private abort = false
 
   async start(pcIp: string): Promise<void> {
-    this.stop()
+    await this.shutdown()
     this.error = null
     const server = createServer((sock) => this.accept(sock))
     try {
@@ -168,6 +184,7 @@ export class Link {
   }
 
   stop(): void {
+    this.generation++
     if (this.ticker) clearInterval(this.ticker)
     this.ticker = null
     try {
@@ -182,8 +199,39 @@ export class Link {
     this.server = null
     this.pcIp = null
     this.loaded.clear()
+    this.pendingLand.clear()
     this.armed = false
+    this.flying = false
     this.abort = true
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.shuttingDown) return this.shuttingDown
+    if (!this.flying) {
+      this.stop()
+      return
+    }
+    this.abort = true
+    this.armed = false
+    let timer: ReturnType<typeof setTimeout>
+    this.shuttingDown = Promise.race([
+      Promise.all([...this.conns.values()].filter((c) => this.isLive(c)).map((c) => this.sendLanding(c))),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, 500) }),
+    ]).finally(() => {
+      clearTimeout(timer)
+      this.stop()
+      this.shuttingDown = null
+    }).then(() => undefined)
+    return this.shuttingDown
+  }
+
+  private isLive(c: Conn | undefined): c is Conn {
+    return Boolean(c && this.conns.get(c.ip) === c && !c.lost && !c.sock.destroyed && c.sock.writable)
+  }
+
+  private write(c: Conn, frame: Uint8Array): Promise<boolean> {
+    if (!this.isLive(c)) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => c.sock.write(frame, (error) => resolve(!error))).catch(() => false)
   }
 
   private drop(c: Conn): void {
@@ -194,13 +242,20 @@ export class Link {
 
   private accept(sock: TcpSocket): void {
     const ip = (sock.remoteAddress ?? '').replace(/^::ffff:/, '')
-    this.conns.get(ip) && this.drop(this.conns.get(ip)!)
+    const previous = this.conns.get(ip)
+    if (previous) {
+      this.loaded.delete(ip)
+      this.armed = false
+      this.drop(previous)
+    }
     let beat = 0
     const c: Conn = {
       ip,
       sock,
       telemetry: null,
       lastRx: 0,
+      telemetryCount: 0,
+      uploading: false,
       lost: false,
       beat: setInterval(() => sock.write(heartbeatFrame(beat++ % 256), () => undefined), 50),
     }
@@ -216,6 +271,7 @@ export class Link {
       }
     })
     sock.write(pilotCallbackFrame())
+    if (this.pendingLand.has(ip)) this.land(ip)
     let buf: Buffer = Buffer.alloc(0)
     sock.on('data', (chunk: Buffer) => {
       const parsed = parseFrames(Buffer.concat([buf, chunk]))
@@ -226,6 +282,7 @@ export class Link {
         if (t) {
           c.telemetry = t
           c.lastRx = Date.now()
+          c.telemetryCount++
         }
       }
     })
@@ -237,11 +294,12 @@ export class Link {
    * reports. Nothing is started: the motors do not spin.
    */
   async upload(ip: string, steps: Step[], maxHeightCm: number): Promise<UploadResult> {
+    if (this.flying || this.shuttingDown) return { ok: false, message: 'Идёт полёт: загрузка недоступна' }
+    const c = this.conns.get(ip)
+    if (c?.uploading) return { ok: false, message: `Дрон ${ip}: загрузка уже идёт` }
     this.loaded.delete(ip)
     this.armed = false
-    if (this.flying) return { ok: false, message: 'Идёт полёт: загрузка недоступна' }
-    const c = this.conns.get(ip)
-    if (!c || c.lost || !c.telemetry || Date.now() - c.lastRx > 3000) return { ok: false, message: `Дрон ${ip} не на связи` }
+    if (!this.isLive(c) || !c.telemetry || Date.now() - c.lastRx > TELEMETRY_MAX_AGE_MS) return { ok: false, message: `Дрон ${ip} не на связи` }
     let mission
     try {
       mission = compileDrone(steps)
@@ -253,34 +311,76 @@ export class Link {
     const problems = uploadProblems(mission, { batteryV: t.batteryV, x: t.x, y: t.y }, maxHeightCm)
     if (problems.length) return { ok: false, message: problems.join('; ') }
 
-    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
-    const send = (b: Uint8Array) =>
-      new Promise<void>((ok, fail) => c.sock.write(b, (err) => (err ? fail(err) : ok())))
+    const disconnected = { ok: false, message: `Дрон ${ip} потерял связь во время загрузки. Проверьте питание и повторите` }
+    c.uploading = true
     try {
-      await send(clearMissionFrame())
+      if (!(await this.write(c, clearMissionFrame()))) return disconnected
       await wait(300)
-      for (const f of missionFrames(mission)) {
-        await send(f)
-        await wait(20)
+      const frames = missionFrames(mission)
+      for (const [i, f] of frames.entries()) {
+        if (!(await this.write(c, f))) return disconnected
+        if (i < frames.length - 1) await wait(20)
       }
-      await wait(1200)
-    } catch {
-      return { ok: false, message: `Дрон ${ip} потерял связь во время загрузки. Проверьте питание и повторите` }
+      // Count only packets received after the last write, including packets in the same millisecond.
+      const afterWrite = c.telemetryCount
+      const expected = missionChecksum(mission)
+      const deadline = performance.now() + TELEMETRY_MAX_AGE_MS
+      let got: number | undefined
+      while (this.isLive(c)) {
+        if (c.telemetryCount > afterWrite) {
+          got = c.telemetry?.checksum
+          if (got === expected) {
+            this.loaded.set(ip, mission)
+            return { ok: true, message: `Дрон ${ip}: миссия загружена, контрольная сумма ${expected} совпала` }
+          }
+        }
+        if (performance.now() >= deadline) break
+        await wait(25)
+      }
+      if (!this.isLive(c)) return disconnected
+      return got === undefined
+        ? { ok: false, message: `Дрон ${ip}: после загрузки нет свежей телеметрии. Проверьте связь и повторите` }
+        : { ok: false, message: `Дрон ${ip}: миссия не принята. Ждали контрольную сумму ${expected}, получили ${got}. Загрузите ещё раз` }
+    } finally {
+      c.uploading = false
     }
-    const got = c.telemetry?.checksum
-    const expected = missionChecksum(mission)
-    if (got === expected) this.loaded.set(ip, mission)
-    return got === expected
-      ? { ok: true, message: `Дрон ${ip}: миссия загружена, контрольная сумма ${expected} совпала` }
-      : { ok: false, message: `Дрон ${ip}: миссия не принята. Ждали контрольную сумму ${expected}, получили ${got}. Загрузите ещё раз` }
   }
 
   /** Arm: only with a mission on board a drone that is on the link. Disarming is always possible. */
   arm(on: boolean): boolean {
-    const alive = (ip: string) => this.conns.get(ip) && !this.conns.get(ip)!.lost
     if (!on) this.armed = false
-    else if (!this.flying && [...this.loaded.keys()].some(alive)) this.armed = true
+    else if (!this.flying && !this.shuttingDown && [...this.loaded.keys()].some((ip) => this.isLive(this.conns.get(ip)))) this.armed = true
     return this.armed
+  }
+
+  private checkLaunch(
+    ips: string[],
+    maxHeightCm: number,
+    confirmed?: LaunchTarget[],
+  ): { targets: LaunchTarget[] } | { message: string } {
+    const targets: LaunchTarget[] = []
+    for (const [i, ip] of ips.entries()) {
+      const conn = this.conns.get(ip)
+      if (!this.isLive(conn)) return { message: `Дрон ${ip} не на связи` }
+      if (confirmed && confirmed[i].conn !== conn) return { message: `Дрон ${ip} переподключился, старт отменён` }
+      const mission = this.loaded.get(ip)
+      if (!mission || (confirmed && confirmed[i].mission !== mission)) {
+        return { message: `Дрон ${ip}: миссия не загружена или изменилась, старт отменён` }
+      }
+      const t = conn.telemetry
+      if (!t || Date.now() - conn.lastRx > TELEMETRY_MAX_AGE_MS) {
+        return { message: `Дрон ${ip}: нет свежей телеметрии, старт отменён` }
+      }
+      const problems = uploadProblems(mission, { batteryV: t.batteryV, x: t.x, y: t.y }, maxHeightCm)
+      if (problems.length) return { message: `Дрон ${ip}: ${problems.join('; ')}` }
+      targets.push({ conn, mission, telemetry: t, firstCell: firstMoveCell(mission) })
+    }
+    const places = targets.map(({ conn, telemetry, firstCell }) => ({
+      ip: conn.ip, x: telemetry.x, y: telemetry.y, firstCell,
+    }))
+    const problems = [...swappedStarts(places), ...crowdedStarts(places)]
+    if (problems.length) return { message: problems[0] }
+    return { targets }
   }
 
   /**
@@ -294,66 +394,53 @@ export class Link {
     confirm: (info: LaunchInfo) => Promise<boolean>,
   ): Promise<UploadResult> {
     if (this.flying) return { ok: false, message: 'Полёт уже идёт' }
+    if (ips.length === 0) return { ok: false, message: 'Миссия не загружена, старт отменён' }
+    const requested = [...new Set(ips)]
+    const before = this.checkLaunch(requested, maxHeightCm)
+    if ('message' in before) return { ok: false, message: before.message }
     if (!this.armed) return { ok: false, message: 'Дрон не взведён, старт отменён' }
-    const targets = ips.filter((ip) => this.loaded.has(ip) && this.conns.get(ip) && !this.conns.get(ip)!.lost)
-    if (targets.length === 0) return { ok: false, message: 'Миссия не загружена, старт отменён' }
-
-    const drones: LaunchDrone[] = []
-    let flies = false
-    for (const ip of targets) {
-      const m = this.loaded.get(ip)!
-      const t = this.conns.get(ip)!.telemetry
-      if (!t) return { ok: false, message: `Дрон ${ip}: нет телеметрии, старт отменён` }
-      const problems = uploadProblems(m, { batteryV: t.batteryV, x: t.x, y: t.y }, maxHeightCm)
-      if (problems.length) return { ok: false, message: `Дрон ${ip}: ${problems.join('; ')}` }
-      flies ||= missionCanFly(m)
-      const first = firstMoveCell(m)
-      const cell = hasFix(t) ? cellFromXY(t.x, t.y) : null
-      drones.push({
-        ip,
-        checksum: missionChecksum(m),
-        maxHeightCm: missionMaxHeight(m),
-        limitCm: maxHeightCm,
-        seconds: missionSeconds(m),
-        cell,
-        firstCell: first,
-        unproven: unprovenSteps(m),
-      })
-    }
-    const swapped = swappedStarts(
-      targets.map((ip) => {
-        const t = this.conns.get(ip)!.telemetry!
-        return { ip, x: t.x, y: t.y, firstCell: firstMoveCell(this.loaded.get(ip)!) }
-      }),
-    )
-    if (swapped.length) return { ok: false, message: swapped[0] }
+    const flies = before.targets.some(({ mission }) => missionCanFly(mission))
+    const drones = before.targets.map(({ conn, mission, telemetry, firstCell }) => ({
+      ip: conn.ip,
+      checksum: missionChecksum(mission),
+      maxHeightCm: missionMaxHeight(mission),
+      limitCm: maxHeightCm,
+      seconds: missionSeconds(mission),
+      cell: hasFix(telemetry) ? cellFromXY(telemetry.x, telemetry.y) : null,
+      firstCell,
+      unproven: unprovenSteps(mission),
+    }))
     if (!(await confirm({ flies, drones }))) return { ok: false, message: 'Старт отменён' }
-    if (!this.armed || this.flying) return { ok: false, message: 'Старт отменён: состояние изменилось' }
+    const after = this.checkLaunch(requested, maxHeightCm, before.targets)
+    if ('message' in after) return { ok: false, message: after.message }
+    if (!this.armed || this.flying || this.shuttingDown) return { ok: false, message: 'Старт отменён: состояние изменилось' }
 
     this.abort = false
     this.flying = true
+    const generation = this.generation
     const pcTick = this.tick
     const started: string[] = []
-    for (const ip of targets) {
-      const c = this.conns.get(ip)!
-      try {
-        await new Promise<void>((ok, fail) =>
-          c.sock.write(startFrame(startTick(c.telemetry?.clock ?? 0, pcTick)), (e) => (e ? fail(e) : ok())),
-        )
-        started.push(ip)
-      } catch {
-        this.land(ip)
+    for (const { conn, telemetry } of after.targets) {
+      const sent = await this.write(conn, startFrame(startTick(telemetry.clock, pcTick)))
+      if (generation !== this.generation || this.shuttingDown) {
+        return { ok: false, message: 'Старт отменён: состояние изменилось' }
       }
-    }
-    if (started.length === 0) {
-      this.flying = false
-      this.armed = false
-      return { ok: false, message: 'Не удалось отправить старт: связь потеряна' }
+      if (!sent || !this.isLive(conn) || this.abort || !this.armed) {
+        for (const ip of [...started, conn.ip]) {
+          this.land(ip)
+          this.loaded.delete(ip)
+        }
+        this.flying = false
+        this.armed = false
+        return { ok: false, message: `Не удалось завершить старт: дрон ${conn.ip}` }
+      }
+      started.push(conn.ip)
     }
     let left = started.length
-    for (const ip of started) {
-      void this.watch(ip, this.loaded.get(ip)!).finally(() => {
-        this.loaded.delete(ip) // load again before the next flight
+    for (const { conn, mission } of after.targets) {
+      void this.watch(conn, mission, generation).finally(() => {
+        if (generation !== this.generation) return
+        this.loaded.delete(conn.ip) // load again before the next flight
         if (--left === 0) {
           this.flying = false
           this.armed = false // arming never survives a flight
@@ -366,29 +453,45 @@ export class Link {
   /** Send all_autoLand to one drone, three times (idempotent, a no-op on the ground). */
   private land(ip: string): void {
     const c = this.conns.get(ip)
-    if (!c || c.lost) return
-    for (let i = 0; i < 3; i++) setTimeout(() => !c.lost && c.sock.write(ALL_AUTOLAND, () => undefined), i * 100)
+    if (!this.isLive(c)) {
+      this.pendingLand.add(ip)
+      return
+    }
+    this.pendingLand.delete(ip)
+    const generation = this.generation
+    void this.sendLanding(c).then((sent) => {
+      if (sent || generation !== this.generation) return
+      const current = this.conns.get(ip)
+      if (current !== c && this.isLive(current)) this.land(ip)
+      else this.pendingLand.add(ip)
+    })
   }
 
-  private async watch(ip: string, m: Mission): Promise<void> {
-    const c = this.conns.get(ip)
-    if (!c) return
+  private async sendLanding(c: Conn): Promise<boolean> {
+    const sent = await Promise.all([0, 100, 200].map(async (ms) => {
+      if (ms) await wait(ms)
+      return this.write(c, ALL_AUTOLAND)
+    }))
+    return sent.some(Boolean)
+  }
+
+  private async watch(c: Conn, m: Mission, generation: number): Promise<void> {
     const flies = missionCanFly(m)
     const deadline = Date.now() + (flies ? missionSeconds(m) + 20 : 8) * 1000
     let seenRunning = false
     try {
       while (Date.now() < deadline) {
-        if (c.lost || this.abort) return
+        if (!this.isLive(c) || this.abort) return
         if (c.telemetry) {
           const running = c.telemetry.running === 1
           seenRunning ||= running
           if (seenRunning && !running) break
         }
-        await new Promise((r) => setTimeout(r, 100))
+        await wait(100)
       }
-      if (!flies && !c.lost) c.sock.write(stopFrame(), () => undefined)
+      if (!flies) void this.write(c, stopFrame())
     } finally {
-      this.land(ip) // after every started mission, and after a loss, an abort or an error: land
+      if (generation === this.generation && !this.shuttingDown) this.land(c.ip)
     }
   }
 
@@ -409,8 +512,8 @@ export class Link {
     this.armed = false
     let sent = 0
     for (const c of this.conns.values()) {
-      if (c.lost) continue
-      for (let i = 0; i < 3; i++) setTimeout(() => !c.lost && c.sock.write(ALL_AUTOLAND, () => undefined), i * 100)
+      if (!this.isLive(c)) continue
+      this.land(c.ip)
       sent++
     }
     return sent

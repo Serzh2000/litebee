@@ -6,7 +6,7 @@ import { getLang, plural, setLang, tr } from '@core/i18n'
 import { EN } from '@core/i18n/en'
 import { groupFindings } from '@core/groups'
 import { stepText } from '@core/labels'
-import { compileDrone, firstLegProblem, swappedStarts, UploadUnsupported, uploadProblems } from '@core/mission'
+import { compileDrone, crowdedStarts, firstLegProblem, swappedStarts, UploadUnsupported, uploadProblems } from '@core/mission'
 import { preflight } from '../src/renderer/src/state/preflight'
 import { buildShow, type ShowData, type Step } from '@core/show'
 import catalog from '../src/renderer/src/data/catalog.json'
@@ -135,8 +135,12 @@ describe('what the app shows in English has no Russian left', () => {
         { ip: 'a', x: 160, y: 40, firstCell: 13 },
         { ip: 'b', x: 40, y: 40, firstCell: 16 },
       ]),
+      ...crowdedStarts([
+        { ip: 'a', x: 60, y: 40, firstCell: 13 },
+        { ip: 'b', x: 100, y: 40, firstCell: 15 },
+      ]),
     ].filter((x): x is string => x !== null)
-    expect(start).toHaveLength(3)
+    expect(start).toHaveLength(4)
     expect(left(start.map((p) => tr(p)))).toEqual([])
     const refused: string[] = []
     for (const steps of [

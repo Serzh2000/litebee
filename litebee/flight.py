@@ -16,7 +16,7 @@ from typing import Callable, Optional
 from . import protocol as proto
 from .link import DroneConn, Link
 from .mission import Mission
-from .safety import MIN_VOLTS, SafetyError, check_position, preflight
+from .safety import MIN_VOLTS, SafetyError, check_land_flag, check_position, preflight
 
 
 class MissionRejected(Exception):
@@ -153,6 +153,7 @@ def run_mission(link: Link, ip: str, mission: Mission, *, go: bool = False,
             result.outcome = "dry-run"
             log("Миссия загружена и проверена, моторы НЕ запущены (нет --go)")
             return result
+        check_land_flag(land_flag)
         start_mission(link, conn, mission, arm=True, log=log)
         started = result.started = True
         if mission.can_fly:

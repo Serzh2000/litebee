@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { checkShow, DEFAULT_MAX_HEIGHT_CM, HARD_MAX_HEIGHT_CM, type Finding } from '@core/checks'
 import { detectArea, FULL, migrateCells, QUARTERS, sameArea, type Area } from '@core/area'
 import { groupFindings } from '@core/groups'
@@ -78,6 +78,7 @@ export interface RunState {
  */
 export interface Project {
   key: number
+  revision: number
   source: string
   data: ShowData
   /** the file name shown while there is no path: the example's file or a new project's name */
@@ -277,11 +278,11 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
   const emergency = useCallback(() => {
     playback.stop()
     setPlacing(null)
-    if (!link.connected) {
-      setNotice(tr('Аварийная посадка: дронов на связи нет, остановлена симуляция.'))
-      return
-    }
-    void link.emergency().then((n) => setNotice(tr('Аварийная посадка: команда отправлена дронам: {n}.', { n })))
+    const report = (n: number) => setNotice(n > 0
+      ? tr('Аварийная посадка: команда отправлена дронам: {n}.', { n })
+      : tr('Аварийная посадка: дронов на связи нет, остановлена симуляция.'))
+    if (link.available) void link.emergency().then(report)
+    else report(0)
   }, [playback, link])
 
   useEffect(() => {
@@ -304,9 +305,10 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
   // Which drone of the show each drone on the link is. The person chooses; nothing is uploaded to a drone without a role.
   // What the person picked wins; a drone they left alone gets its number from the cell it stands on.
   const [manual, setManual] = useState<Record<string, number | null>>({})
+  const [loading, setLoading] = useState(false)
   // Numbers from cells are read on the ground before the upload only: after it, and in flight, the drones change
   // cells and every number would move to another drone at once. The last numbers stay until the missions are done.
-  const frozen = rolesFrozen(link.state)
+  const frozen = rolesFrozen(link.state) || loading
   const lastAuto = useRef<Record<string, number>>({})
   const auto = useMemo(() => {
     if (!frozen) lastAuto.current = autoRoles(show, link.active)
@@ -314,11 +316,16 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
   }, [show, link.active, frozen])
   const roles = useMemo(() => resolveRoles(manual, auto, link.active.map((d) => d.ip)), [manual, auto, link.active])
   const [uploads, setUploads] = useState<Record<string, Upload>>({})
-  const [loading, setLoading] = useState(false)
-  // A changed show or limit makes what is on board out of date.
-  useEffect(() => setUploads({}), [show, maxHeight])
+  const uploadContext = useRef<{ revision: number; maxHeight: number } | null>(null)
+  useLayoutEffect(() => {
+    uploadContext.current = { revision: project.revision, maxHeight }
+    setUploads({})
+    return () => { uploadContext.current = null }
+  }, [project.revision, maxHeight])
   const assigned = link.active.filter((d) => roles[d.ip])
   const loadBlock = useMemo(() => {
+    if (project.run.state === 'error') return 'Исправьте ошибку Python, чтобы загрузить шоу'
+    if (project.run.state === 'running') return 'Дождитесь пересчёта шоу'
     if (!link.connected) return link.state && !link.state.allowed ? 'Опрос дронов выключен: включите его в панели «Связь с дронами»' : 'Нет дронов на связи'
     if (assigned.length === 0) return 'Назначьте бортам дроны на связи в расписании'
     for (const d of assigned) {
@@ -332,39 +339,46 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
       }
     }
     return null
-  }, [link.connected, assigned, roles, show])
+  }, [project.run.state, link.connected, link.state?.allowed, assigned, roles, show])
   const onBoard = new Set(link.state?.loaded ?? [])
-  const loaded = missionsReady(link.active.map((d) => d.ip), roles, uploads, onBoard)
+  const loaded = !loadBlock && !loading && missionsReady(link.active.map((d) => d.ip), roles, uploads, onBoard, project.revision)
   const armed = Boolean(link.state?.armed)
   const flying = Boolean(link.state?.flying)
 
   const load = async () => {
-    if (loadBlock || loading || !window.litebee) return
+    const context = uploadContext.current
+    if (loadBlock || loading || flying || !window.litebee || !context) return
     setLoading(true)
     setNotice('')
     let done = 0
-    for (const d of assigned) {
-      const model = show.drones.find((m) => m.number === roles[d.ip])!
-      const r = await window.litebee.link.upload({ ip: d.ip, steps: model.steps, maxHeightCm: maxHeight })
-      const role = roles[d.ip]
-      setUploads((u) => ({ ...u, [d.ip]: { ...r, role } }))
-      if (r.ok) done++
+    try {
+      for (const d of assigned) {
+        const role = roles[d.ip]
+        const model = show.drones.find((m) => m.number === role)!
+        const r = await window.litebee.link.upload({ ip: d.ip, steps: model.steps, maxHeightCm: context.maxHeight })
+        if (uploadContext.current !== context) return
+        setUploads((u) => ({ ...u, [d.ip]: { ...r, role, revision: context.revision } }))
+        if (r.ok) done++
+      }
+      setNotice(
+        done === assigned.length
+          ? tr('Миссия загружена в дронов: {n}.', { n: done })
+          : tr('Загружено {a} из {b}: смотрите причины в списке дронов.', { a: done, b: assigned.length }),
+      )
+    } finally {
+      link.refresh()
+      setLoading(false)
     }
-    link.refresh()
-    setLoading(false)
-    setNotice(
-      done === assigned.length
-        ? tr('Миссия загружена в дронов: {n}.', { n: done })
-        : tr('Загружено {a} из {b}: смотрите причины в списке дронов.', { a: done, b: assigned.length }),
-    )
   }
 
   const arm = async () => {
+    if (!armed && (!loaded || flying)) return
     await link.arm(!armed)
     setNotice(armed ? tr('Взвод снят.') : tr('Дроны взведены. Старт спросит подтверждение.'))
   }
 
   const go = async () => {
+    if (!loaded || !armed || flying) return
     const ips = assigned.map((d) => d.ip)
     const r = await link.go(ips, maxHeight)
     if (r) setNotice(tr(r.message))
@@ -593,7 +607,7 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
                       roles={roles}
                       autoIps={new Set(Object.keys(roles).filter((ip) => roles[ip] && !(ip in manual)))}
                       onRole={(ip, n) => (n === null ? assign(roles[ip] ?? -1, null) : assign(n, ip))}
-                      uploads={Object.fromEntries(Object.entries(uploads).filter(([ip, u]) => u.role === roles[ip]))}
+                      uploads={Object.fromEntries(Object.entries(uploads).filter(([ip, u]) => u.revision === project.revision && u.role === roles[ip]))}
                       onForget={() => void link.forget()}
                     />
                   </div>
@@ -613,12 +627,13 @@ export default function App() {
   const firstShow = SHOWS.find((s) => s.id === START.show) ?? SHOWS.find((s) => s.id === 'my_dream') ?? SHOWS[0]
   const [project, setProject] = useState<Project>({
     key: 0,
+    revision: 0,
     source: firstShow.source,
     data: firstShow.data ?? EMPTY,
     label: firstShow.file,
     path: null,
     saved: true,
-    run: { state: 'ok' },
+    run: { state: 'running' },
   })
   useLang() // the whole page redraws when the language changes
   // the start window greets a launch without an address that points at a show
@@ -629,31 +644,24 @@ export default function App() {
   const [note, setNote] = useState('')
 
   // The source runs in Python a moment after the last keystroke; a run that is overtaken by a newer one is dropped.
-  const lastRun = useRef<string | null>(null)
   useEffect(() => {
-    const { key, source } = project
-    const token = `${key}:${source}`
-    if (lastRun.current === token) return
-    const first = lastRun.current === null
+    const { revision, source, path } = project
     const timer = setTimeout(
       async () => {
-        lastRun.current = token
-        setProject((p) => (p.key === key && p.source === source ? { ...p, run: { state: 'running' } } : p))
-        const result = await runner.run(source, project.path ? baseName(project.path) : 'show.py')
+        const result = await runner.run(source, path ? baseName(path) : 'show.py')
         setProject((p) => {
-          if (p.key !== key || p.source !== source) return p
+          if (p.revision !== revision) return p
           return 'ok' in result ? { ...p, data: result.ok, run: { state: 'ok' } } : { ...p, run: { state: 'error', error: result.error, line: result.line } }
         })
       },
-      first ? 0 : 450,
+      revision === 0 ? 0 : 450,
     )
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project.key, project.source])
+  }, [project.revision])
 
   const replace = (source: string, data: ShowData, label: string, path: string | null, saved: boolean, message: string) => {
-    lastRun.current = ''
-    setProject((p) => ({ key: p.key + 1, source, data, label, path, saved, run: { state: 'running' } }))
+    setProject((p) => ({ key: p.key + 1, revision: p.revision + 1, source, data, label, path, saved, run: { state: 'running' } }))
     setOpened((n) => n + 1)
     setNote(message)
   }
@@ -711,7 +719,9 @@ export default function App() {
         key={project.key}
         project={project}
         actions={actions}
-        onSource={(text) => setProject((p) => ({ ...p, source: text, saved: false }))}
+        onSource={(text) => setProject((p) => p.source === text ? p : {
+          ...p, source: text, revision: p.revision + 1, saved: false, run: { state: 'running' },
+        })}
         note={note}
         first={opened === 0}
         inactive={home || wizard}

@@ -4,7 +4,7 @@
  *
  * Times are cumulative, in 0.1 s, u16 little endian; moveXY data is (row_cm, col_cm) as u16 LE + 8 zero bytes.
  */
-import { DEFAULT_MAX_HEIGHT_CM, MAX_LEG_SPEED_CM_S, MAX_START_DISTANCE_CM } from './checks'
+import { DEFAULT_MAX_HEIGHT_CM, MAX_LEG_SPEED_CM_S, MAX_START_DISTANCE_CM, MIN_APPROACH_CM } from './checks'
 import { frame } from './protocol'
 import { CELL_CM, GRID_CELLS, GRID_W, cellFromXY, type Step } from './show'
 
@@ -245,6 +245,24 @@ export function swappedStarts(drones: StartPlace[]): string[] {
         `Дрон ${d.ip} стоит ближе к клетке ${other.firstCell} (старт дрона ${other.ip}), чем к своей клетке ${d.firstCell}. ` +
           `Переставьте дроны на свои клетки и повторите`,
       )
+    }
+  }
+  return out
+}
+
+/** Drones standing too close when their planned starts leave enough room. */
+export function crowdedStarts(drones: StartPlace[]): string[] {
+  const out: string[] = []
+  const placed = drones.flatMap(({ ip, x, y, firstCell }) =>
+    firstCell !== null && (x || y) ? [{ ip, x, y, start: cellXY(firstCell) }] : [],
+  )
+  for (const [i, a] of placed.entries()) {
+    for (const b of placed.slice(i + 1)) {
+      const actual = Math.hypot(a.x - b.x, a.y - b.y)
+      const planned = Math.hypot(a.start.x - b.start.x, a.start.y - b.start.y)
+      if (actual < MIN_APPROACH_CM && planned >= MIN_APPROACH_CM) {
+        out.push(`Дроны ${a.ip} и ${b.ip} стоят слишком близко: ${actual.toFixed(1)} см. Разведите дроны по своим клеткам`)
+      }
     }
   }
   return out

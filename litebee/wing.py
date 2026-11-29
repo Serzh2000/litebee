@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
 from .remote import DataPackage, RemoteError, RemoteLink, to_remote
-from .safety import MIN_VOLTS, SafetyError
+from .safety import MIN_VOLTS, SafetyError, check_land_flag
 
 MSG_CALIBRATE, MSG_TAKEOFF, MSG_LAND, MSG_MODE, MSG_POSITION = 10, 16, 17, 29, 30
 MODE_HOLD = 2
@@ -179,8 +179,7 @@ class WingFlight:
             raise SafetyError(f"Батарея {d.voltage:.1f} В ниже порога {self.min_volts:.1f} В: зарядите дрон")
         if abs(d.roll_deg) > MAX_FLAT_TILT_DEG or abs(d.pitch_deg) > MAX_FLAT_TILT_DEG:
             raise SafetyError(f"Дрон лежит не ровно (крен {d.roll_deg}°, тангаж {d.pitch_deg}°): положите его ровно")
-        if self.land_flag and os.path.exists(self.land_flag):
-            raise SafetyError(f"Есть файл {self.land_flag}: удалите его")
+        check_land_flag(self.land_flag)
         return d
 
     def _check_in_flight(self):
@@ -252,6 +251,7 @@ class WingFlight:
         try:
             self._send("калибровка", calibrate_msg())
             self._wait(t.calibrate_s, check=False)
+            check_land_flag(self.land_flag)
             self._send("взлёт", takeoff_msg())
             self.airborne = True
             self._wait(t.takeoff_s)

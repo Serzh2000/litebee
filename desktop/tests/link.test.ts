@@ -1,5 +1,5 @@
-import { connect } from 'node:net'
-import { afterEach, describe, expect, it } from 'vitest'
+import { connect, Socket } from 'node:net'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Link } from '../src/main/link'
 import type { Step } from '../src/core/show'
 import square from '../shows/quarter_square.json'
@@ -19,10 +19,56 @@ const telemetry = (x: number, y: number, z: number, volts: number, running = 0, 
 }
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+const IP = '127.0.0.1'
+const SECOND_IP = '127.0.0.2'
+const START = 2 * 256 + 8
+const LAND = 2 * 256 + 3
+const steps = square.drones['1'] as Step[]
+const moveTo = (cell: number): Step[] => [{ kind: 'code', seconds: 1, args: { cell }, line: 1 }]
 
 describe('Link', () => {
   const link = new Link()
-  afterEach(() => link.stop())
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    await link.shutdown()
+  })
+
+  async function connectDrone({ ip = IP, x = 40, y = 40, initialChecksum = 0, answer = true } = {}) {
+    const drone = connect({ port: TCP_PORT, host: IP, localAddress: ip })
+    const seen: number[] = []
+    const lastUploadFrame = vi.fn()
+    let buf: Buffer = Buffer.alloc(0)
+    drone.on('data', (chunk: Buffer) => {
+      const parsed = parseFrames(Buffer.concat([buf, chunk]))
+      buf = parsed.rest
+      for (const f of parsed.frames) {
+        seen.push(f.group * 256 + f.id)
+        if (f.group === 3 && f.id === 0) checksum = 0
+        if (f.group === 3 && f.id === 2) {
+          checksum += f.data[6]
+          if (f.data[0] === f.data[2]) {
+            lastUploadFrame()
+            if (answer) drone.write(telemetry(x, y, 0, 7.9, 0, checksum))
+          }
+        }
+      }
+    })
+    let checksum = 0
+    await new Promise((resolve, reject) => drone.once('connect', resolve).once('error', reject))
+    drone.write(telemetry(x, y, 0, 7.9, 0, initialChecksum))
+    await vi.waitFor(() => expect(link.state().drones.find((d) => d.ip === ip)).toMatchObject({ x, y, lost: false }))
+    return { drone, seen, lastUploadFrame }
+  }
+
+  async function loadPair() {
+    await link.start(IP)
+    const a = await connectDrone({ x: 60 })
+    const b = await connectDrone({ ip: SECOND_IP, x: 120 })
+    const results = await Promise.all([link.upload(IP, moveTo(13), 150), link.upload(SECOND_IP, moveTo(15), 150)])
+    expect(results).toMatchObject([{ ok: true }, { ok: true }])
+    expect(link.arm(true)).toBe(true)
+    return [a, b] as const
+  }
 
   it('answers a drone with the callback and heartbeats, and reports its telemetry', async () => {
     await link.start('127.0.0.1')
@@ -63,16 +109,9 @@ describe('Link', () => {
   })
 
   it('uploads, arms and starts a mission, watches it end and lands the drone after it', async () => {
-    await link.start('127.0.0.1')
-    const drone = connect(TCP_PORT, '127.0.0.1')
-    const seen: number[] = []
-    drone.on('data', (c: Buffer) => parseFrames(c).frames.forEach((f) => seen.push(f.group * 256 + f.id)))
-    await new Promise((r) => drone.once('connect', r))
-    // the drone stands on cell 13 with a good battery and reports the checksum of the mission we are about to send (118)
-    drone.write(telemetry(40, 40, 0, 7.9, 0, 118))
-    await wait(150)
+    await link.start(IP)
+    const { drone, seen } = await connectDrone()
 
-    const steps = (square.drones as Record<string, unknown>)['1'] as Step[]
     const up = await link.upload('127.0.0.1', steps, 150)
     expect(up).toMatchObject({ ok: true })
     expect(link.state().loaded).toEqual(['127.0.0.1'])
@@ -96,15 +135,9 @@ describe('Link', () => {
   })
 
   it('refuses to start when the battery has dropped, and land on an emergency in flight', async () => {
-    await link.start('127.0.0.1')
-    const drone = connect(TCP_PORT, '127.0.0.1')
-    const seen: number[] = []
-    drone.on('data', (c: Buffer) => parseFrames(c).frames.forEach((f) => seen.push(f.group * 256 + f.id)))
-    await new Promise((r) => drone.once('connect', r))
-    drone.write(telemetry(40, 40, 0, 7.9, 0, 118))
-    await wait(150)
-    const steps = (square.drones as Record<string, unknown>)['1'] as Step[]
-    await link.upload('127.0.0.1', steps, 150)
+    await link.start(IP)
+    const { drone, seen } = await connectDrone()
+    expect(await link.upload(IP, steps, 150)).toMatchObject({ ok: true })
     link.arm(true)
     drone.write(telemetry(40, 40, 0, 6.5, 0, 118))
     await wait(150)
@@ -118,6 +151,161 @@ describe('Link', () => {
     expect(seen.filter((k) => k === 2 * 256 + 3).length).toBeGreaterThanOrEqual(1)
     expect(link.state()).toMatchObject({ flying: false, armed: false })
     drone.destroy()
+  })
+
+  it('rejects an upload when only old telemetry has the right checksum', async () => {
+    await link.start(IP)
+    await connectDrone({ initialChecksum: 118, answer: false })
+    expect(await link.upload(IP, steps, 150)).toMatchObject({ ok: false, message: expect.stringContaining('нет свежей телеметрии') })
+    expect(link.state().loaded).toEqual([])
+  })
+
+  it('rejects a checksum from a replacement connection during upload', async () => {
+    await link.start(IP)
+    const { lastUploadFrame } = await connectDrone({ answer: false })
+    const upload = link.upload(IP, moveTo(13), 150)
+    await vi.waitFor(() => expect(lastUploadFrame).toHaveBeenCalled())
+    await connectDrone({ initialChecksum: 3 })
+    expect(await upload).toMatchObject({ ok: false, message: expect.stringContaining('потерял связь во время загрузки') })
+    expect(link.state().loaded).toEqual([])
+  })
+
+  it('refuses the entire launch when a requested drone never received a mission', async () => {
+    await link.start(IP)
+    const { seen } = await connectDrone()
+    await connectDrone({ ip: SECOND_IP, x: 120 })
+    expect(await link.upload(IP, moveTo(13), 150)).toMatchObject({ ok: true })
+    expect(link.arm(true)).toBe(true)
+    const confirm = vi.fn(async () => true)
+    expect(await link.launch([IP, SECOND_IP], 150, confirm)).toMatchObject({ ok: false, message: expect.stringContaining(SECOND_IP) })
+    expect(confirm).not.toHaveBeenCalled()
+    expect(seen).not.toContain(START)
+  })
+
+  it('refuses the entire launch when a requested drone is lost', async () => {
+    const [a, b] = await loadPair()
+    b.drone.destroy()
+    await vi.waitFor(() => expect(link.state().drones.find((d) => d.ip === SECOND_IP)?.lost).toBe(true))
+    const confirm = vi.fn(async () => true)
+    expect(await link.launch([IP, SECOND_IP], 150, confirm)).toMatchObject({ ok: false, message: expect.stringContaining(SECOND_IP) })
+    expect(confirm).not.toHaveBeenCalled()
+    expect(a.seen).not.toContain(START)
+  })
+
+  it.each([false, true])('refuses stale telemetry before any start frame (during confirmation: %s)', async (duringConfirm) => {
+    await link.start(IP)
+    const { seen } = await connectDrone()
+    expect(await link.upload(IP, moveTo(13), 150)).toMatchObject({ ok: true })
+    expect(link.arm(true)).toBe(true)
+    let now = Date.now()
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    if (!duringConfirm) now += 3001
+    const confirm = vi.fn(async () => {
+      now += 3001
+      return true
+    })
+    expect(await link.launch([IP], 150, confirm)).toMatchObject({ ok: false, message: expect.stringContaining('нет свежей телеметрии') })
+    expect(confirm).toHaveBeenCalledTimes(duringConfirm ? 1 : 0)
+    expect(seen).not.toContain(START)
+  })
+
+  it('checks the battery again after confirmation', async () => {
+    await link.start(IP)
+    const { drone, seen } = await connectDrone()
+    expect(await link.upload(IP, moveTo(13), 150)).toMatchObject({ ok: true })
+    expect(link.arm(true)).toBe(true)
+    expect(await link.launch([IP], 150, async () => {
+      drone.write(telemetry(40, 40, 0, 6.5, 0, 3))
+      await vi.waitFor(() => expect(link.state().drones[0].batteryV).toBe(6.5))
+      return true
+    })).toMatchObject({ ok: false, message: expect.stringContaining('Батарея') })
+    expect(seen).not.toContain(START)
+  })
+
+  it.each([[100, 'слишком близко'], [50, 'стоит ближе к клетке']])('rechecks the standing positions after confirmation', async (x, reason) => {
+    const [a, b] = await loadPair()
+    expect(await link.launch([IP, SECOND_IP], 150, async () => {
+      b.drone.write(telemetry(x, 40, 0, 7.9, 0, 3))
+      await vi.waitFor(() => expect(link.state().drones.find((d) => d.ip === SECOND_IP)?.x).toBe(x))
+      return true
+    })).toMatchObject({ ok: false, message: expect.stringContaining(reason) })
+    expect(a.seen).not.toContain(START)
+    expect(b.seen).not.toContain(START)
+  })
+
+  it('invalidates the mission and arming on reconnection and rejects launch after confirmation', async () => {
+    await link.start(IP)
+    const old = await connectDrone()
+    const mission = moveTo(13)
+    expect(await link.upload(IP, mission, 150)).toMatchObject({ ok: true })
+    expect(link.arm(true)).toBe(true)
+    expect(await link.launch([IP], 150, async () => {
+      const replacement = await connectDrone({ x: 41 })
+      expect(link.state()).toMatchObject({ armed: false, loaded: [] })
+      expect(await link.upload(IP, mission, 150)).toMatchObject({ ok: true })
+      expect(link.arm(true)).toBe(true)
+      expect(replacement.seen).not.toContain(START)
+      return true
+    })).toMatchObject({ ok: false, message: expect.stringContaining('переподключился') })
+    expect(old.seen).not.toContain(START)
+  })
+
+  it('rejects a mission reuploaded during confirmation on the same connection', async () => {
+    await link.start(IP)
+    const { seen } = await connectDrone()
+    const mission = moveTo(13)
+    expect(await link.upload(IP, mission, 150)).toMatchObject({ ok: true })
+    expect(link.arm(true)).toBe(true)
+    expect(await link.launch([IP], 150, async () => {
+      expect(await link.upload(IP, mission, 150)).toMatchObject({ ok: true })
+      expect(link.arm(true)).toBe(true)
+      return true
+    })).toMatchObject({ ok: false, message: expect.stringContaining('миссия не загружена или изменилась') })
+    expect(seen).not.toContain(START)
+  })
+
+  it('lands drones already started when sending a later start fails', async () => {
+    const [a, b] = await loadPair()
+    const write = Socket.prototype.write
+    vi.spyOn(Socket.prototype, 'write').mockImplementation(function (this: Socket, data, ...args: unknown[]) {
+      if (this.remoteAddress === SECOND_IP && data instanceof Uint8Array && data[3] === 2 && data[4] === 8) {
+        throw new Error('start write failed')
+      }
+      return Reflect.apply(write, this, [data, ...args]) as boolean
+    })
+
+    expect(await link.launch([IP, SECOND_IP], 150, async () => true)).toMatchObject({ ok: false, message: expect.stringContaining(SECOND_IP) })
+    expect(link.state()).toMatchObject({ flying: false, armed: false, loaded: [] })
+    await vi.waitFor(() => expect(a.seen).toContain(LAND))
+    expect(a.seen.indexOf(START)).toBeLessThan(a.seen.indexOf(LAND))
+    expect(a.seen).toContain(START)
+    expect(b.seen).not.toContain(START)
+  })
+
+  it('sends pending landing frames as soon as a lost drone reconnects', async () => {
+    await link.start(IP)
+    const { drone } = await connectDrone()
+    expect(await link.upload(IP, steps, 150)).toMatchObject({ ok: true })
+    expect(link.arm(true)).toBe(true)
+    expect(await link.launch([IP], 150, async () => true)).toMatchObject({ ok: true })
+    drone.destroy()
+    await vi.waitFor(() => expect(link.state().flying).toBe(false))
+    const replacement = await connectDrone()
+    await vi.waitFor(() => expect(replacement.seen.filter((id) => id === LAND)).toHaveLength(3))
+  })
+
+  it.each(['shutdown', 'adapter restart'])('writes landing frames before closing the sockets on %s', async (operation) => {
+    const [a, b] = await loadPair()
+    expect(await link.launch([IP, SECOND_IP], 150, async () => true)).toMatchObject({ ok: true })
+    const closed = Promise.all([a, b].map(({ drone }) => new Promise((r) => drone.once('close', r))))
+    if (operation === 'shutdown') await link.shutdown()
+    else await link.start(SECOND_IP)
+    await closed
+    expect(a.seen.filter((id) => id === LAND)).toHaveLength(3)
+    expect(b.seen.filter((id) => id === LAND)).toHaveLength(3)
+    expect(link.state()).toMatchObject({
+      pcIp: operation === 'shutdown' ? null : SECOND_IP, flying: false, armed: false, loaded: [],
+    })
   })
 
   it('keeps a drone that went away until the archive is cleared', async () => {

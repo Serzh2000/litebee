@@ -40,6 +40,23 @@ def test_cli_hop_go(capsys):
         assert len(drone.starts) == 1 and drone.lands >= 3
 
 
+def test_cli_hop_refuses_land_flag_created_while_connecting(tmp_path, monkeypatch, capsys):
+    flag = tmp_path / "LAND_NOW"
+    wait_for = cli.Link.wait_for
+
+    def wait_with_flag(link, ip, timeout):
+        flag.touch()
+        return wait_for(link, ip, timeout)
+
+    monkeypatch.setattr(cli.Link, "wait_for", wait_with_flag)
+    port = free_port()
+    with FakeDrone(port) as drone:
+        assert run_cli("hop", *net_args(port, drone), "--land-flag", str(flag), "--go") == 1
+        assert drone.starts == []
+    assert flag.exists()
+    assert "удалите его, если посадка больше не нужна, и повторите" in capsys.readouterr().out
+
+
 def test_cli_hop_refuses_bad_args(capsys):
     assert run_cli("hop", "--pc", HOST, "--drone", HOST, "--port", "5", "--land-flag", FLAG, "--height", "200") == 1
     assert run_cli("hop", "--pc", HOST, "--drone", HOST, "--port", "5", "--land-flag", FLAG, "--hover", "11") == 1
