@@ -1,8 +1,8 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useState, useSyncExternalStore } from 'react'
 import { Search } from 'lucide-react'
 import data from '../data/reference.json'
 import './Reference.css'
-import { tr } from '@core/i18n'
+import { getLang, subscribeLang, tr } from '@core/i18n'
 
 interface Entry {
   owner: string
@@ -23,14 +23,15 @@ const HINT = data.statusHint as Record<string, string>
 const norm = (s: string) => s.toLowerCase().replace(/ё/g, 'е')
 
 /** The command reference of the Python DSL (exported from litebee/reference.py): search, details, insert an example. */
-export function Reference({ onInsert }: { onInsert: (code: string) => void }) {
+export function Reference({ onInsert }: { onInsert: (code: string, context: string) => void }) {
   const [query, setQuery] = useState('')
   const [open, setOpen] = useState<string | null>('Drone.takeoff')
+  const lang = useSyncExternalStore(subscribeLang, getLang)
 
   const shown = useMemo(() => {
     const q = norm(query.trim())
-    return q ? ENTRIES.filter((e) => norm(`${e.name} ${e.signature} ${e.summary}`).includes(q)) : ENTRIES
-  }, [query])
+    return q ? ENTRIES.filter((e) => norm(`${e.name} ${e.signature} ${e.summary} ${tr(e.summary)}`).includes(q)) : ENTRIES
+  }, [query, lang])
 
   return (
     <section className="ref" aria-label={tr('Справочник команд')}>
@@ -118,7 +119,7 @@ export function Reference({ onInsert }: { onInsert: (code: string) => void }) {
                             <>
                               <pre>{tr(e.example)}</pre>
                               {e.context !== 'full' && (
-                                <button type="button" className="ref-insert" onClick={() => onInsert(tr(e.example))}>
+                                <button type="button" className="ref-insert" onClick={() => onInsert(tr(e.example), e.context)}>
                                   {tr('Вставить в код')}
                                 </button>
                               )}

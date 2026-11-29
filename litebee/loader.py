@@ -17,6 +17,8 @@ from . import show as show_module
 from .show import MAX_SHOW_STEPS, Drone, Show, ShowTooLarge, Step
 
 SHOW_TIMEOUT_S = 5.0                         # default time limit for running show source
+WORKER_START_TIMEOUT_S = 15.0                 # interpreter and imports, before receiving source
+READY_MARK = b"\x00LITEBEE-READY\x00"
 RESULT_MARK = b"\x00LITEBEE-RESULT\x00"      # precedes the JSON result on the worker's stdout
 
 
@@ -60,9 +62,12 @@ def run_show_source(source: str, filename: str = "<show>") -> Show:
         except Exception as e:
             line = _error_line(e, filename)
             where = f" (строка {line})" if line else ""
+            message = str(e)
+            if message.endswith(where):
+                where = ""
             if isinstance(e, ShowTooLarge):
-                raise ShowLoadError(f"{e}{where}", line) from e
-            raise ShowLoadError(f"{type(e).__name__}: {e}{where}", line) from e
+                raise ShowLoadError(f"{message}{where}", line) from e
+            raise ShowLoadError(f"{type(e).__name__}: {message}{where}", line) from e
     finally:
         if saved is None:
             sys.modules.pop("litebee_show", None)
@@ -132,15 +137,39 @@ class ShowRun:
             except OSError as e:
                 raise ShowLoadError(f"Не удалось запустить проверку шоу: {e}") from e
         proc = self._proc
-        try:
-            out, _ = proc.communicate(payload, timeout=self.timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            raise ShowTimeoutError(f"Шоу выполняется дольше {self.timeout:g} с. Проверьте циклы в коде") from None
-        except BaseException:
-            proc.kill()
-            raise
+        ready = threading.Event()
+        marker = None
+
+        def read_ready():
+            nonlocal marker
+            try:
+                marker = proc.stdout.read(len(READY_MARK))
+            except OSError:
+                pass
+            finally:
+                ready.set()
+
+        reader = threading.Thread(target=read_ready)
+        with proc:
+            try:
+                reader.start()
+                if not ready.wait(WORKER_START_TIMEOUT_S):
+                    raise ShowLoadError(f"Проверка шоу не запустилась за {WORKER_START_TIMEOUT_S:g} с")
+                if self._cancelled:
+                    raise ShowLoadError("Проверка отменена")
+                if marker != READY_MARK:
+                    raise ShowLoadError("Рабочий процесс проверки шоу не запустился")
+                out, _ = proc.communicate(payload, timeout=self.timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise ShowTimeoutError(f"Шоу выполняется дольше {self.timeout:g} с. Проверьте циклы в коде") from None
+            except BaseException:
+                proc.kill()
+                raise
+            finally:
+                if reader.ident is not None:
+                    reader.join()
         if self._cancelled:
             raise ShowLoadError("Проверка отменена")
         i = out.rfind(RESULT_MARK)
@@ -159,7 +188,8 @@ def load_show_source(source: str, filename: str = "<show>", timeout=SHOW_TIMEOUT
     """Run show source and return its module-level `show`.
 
     By default the source runs in a worker process and is killed after `timeout`
-    seconds (ShowTimeoutError, a ShowLoadError). `timeout=None` runs it in-process.
+    seconds from worker readiness (ShowTimeoutError, a ShowLoadError).
+    `timeout=None` runs the source in-process.
     """
     if timeout is None:
         return run_show_source(source, filename)

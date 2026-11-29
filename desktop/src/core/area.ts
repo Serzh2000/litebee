@@ -75,6 +75,7 @@ const CELL_ARGS: Record<string, (number | 'text')[]> = {
   code_s: ['text'],
   circle: [1, 2],
   circle_z: [0, 1],
+  land_on: [0],
 }
 
 export interface Migration {
@@ -97,7 +98,7 @@ function stringEnd(src: string, i: number): number {
 }
 
 /** Splits the text between a call's parentheses at its top-level commas; the pieces keep their whitespace. */
-function splitArgs(text: string): string[] {
+export function splitArgs(text: string): string[] {
   const parts: string[] = []
   let depth = 0
   let from = 0
@@ -119,7 +120,7 @@ function splitArgs(text: string): string[] {
 }
 
 /**
- * Shifts every cell number the source writes as a plain number (in code, code_z, code_s, circle and circle_z) by
+ * Shifts every cell number the source writes as a plain number (in code, code_z, code_s, circle, circle_z and land_on) by
  * `dCol` columns and `dRow` rows. Throws a RangeError naming the cell when one would leave the mat.
  */
 export function migrateCells(source: string, dCol: number, dRow: number): Migration {
@@ -151,7 +152,7 @@ export function migrateCells(source: string, dCol: number, dRow: number): Migrat
       i = end
       continue
     }
-    const call = ch === '.' ? /^\.(code_s|code_z|code|circle_z|circle)\(/.exec(source.slice(i, i + 11)) : null
+    const call = ch === '.' ? /^\.(code_s|code_z|code|circle_z|circle|land_on)\(/.exec(source.slice(i, i + 11)) : null
     if (!call) {
       out += ch
       i++

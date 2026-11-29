@@ -129,3 +129,13 @@ describe('a note of the buzzer on the score', () => {
     expect(addNote(squareSource, show, 99, 1).error).toBeDefined()
   })
 })
+
+
+it('21 inserts the starting cell after the full multiline takeoff and RGB statements', () => {
+  const source = [
+    'show = Show("test")', 'bee = show.drone(1)', 'bee.takeoff(', '    50,', '    2,', ')  # takeoff',
+    'bee.rgb(', '    "green",', ')', 'bee.land()', '',
+  ].join('\r\n')
+  const result = setStartCell(source, 1, 13)
+  expect(result).toEqual({ source: source.replace('bee.land()', 'bee.code(13, 1)\r\nbee.land()') })
+})

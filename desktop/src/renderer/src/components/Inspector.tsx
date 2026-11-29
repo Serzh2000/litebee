@@ -26,7 +26,7 @@ interface Props {
 export function Inspector({ show, t, selected, hoverCell, start, placing, onPlace, notice, editor }: Props) {
   const drone = selected === null ? null : (show.drones.find((d) => d.number === selected) ?? null)
 
-  let body = null
+  let summary = null
   if (drone) {
     const step = stepAt(drone.steps, drone.path, t)
     const [name, rgb] = colorAt(drone.steps, t)
@@ -44,8 +44,8 @@ export function Inspector({ show, t, selected, hoverCell, start, placing, onPlac
       [tr('Светодиод'), isLit(rgb) ? name : '—'],
       [tr('Переход'), moves.length ? tr('{a} из {b}', { a: reached, b: moves.length }) : '—'],
     ]
-    body = (
-      <section className="insp-drone" aria-live="polite">
+    summary = (
+      <>
         <header className="insp-head">
           <span className="tt-bullet num" style={{ borderColor: ring }}>
             {drone.number}
@@ -75,31 +75,19 @@ export function Inspector({ show, t, selected, hoverCell, start, placing, onPlac
           ))}
         </dl>
 
-        <div className="insp-editor">{editor}</div>
-      </section>
-    )
-  } else {
-    const row = hoverCell === null ? null : Math.floor(hoverCell / 12)
-    const col = hoverCell === null ? null : hoverCell % 12
-    body = (
-      <section className="insp-drone" aria-live="polite">
-        <p className="insp-none">{tr('Выберите дрона на карте или в расписании: откроется его программа. Дрона можно перетащить на другую клетку.')}</p>
-        {hoverCell !== null && (
-          <p className="insp-hover">
-            <strong>{tr('Клетка {n}', { n: hoverCell })}</strong>
-            <span>{tr('строка {row}, столбец {col}', { row: row ?? 0, col: col ?? 0 })}</span>
-            <span>{tr('y {y} см, x {x} см', { y: (row ?? 0) * 40, x: (col ?? 0) * 40 })}</span>
-          </p>
-        )}
-      </section>
+      </>
     )
   }
 
   return (
     <aside className="insp" aria-label={tr('Инспектор')}>
       <div className="insp-scroll">
-        {body}
-        {drone && hoverCell !== null && (
+        <section className="insp-drone" aria-live="polite">
+          {summary}
+          {editor && <div className="insp-editor">{editor}</div>}
+          {!editor && !drone && <p className="insp-none">{tr('Выберите дрона на карте или в расписании: откроется его программа. Дрона можно перетащить на другую клетку.')}</p>}
+        </section>
+        {hoverCell !== null && (
           <p className="insp-hover">
             <strong>{tr('Клетка {n}', { n: hoverCell })}</strong>
             <span>{tr('строка {row}, столбец {col}', { row: Math.floor(hoverCell / 12), col: hoverCell % 12 })}</span>

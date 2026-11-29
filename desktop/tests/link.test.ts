@@ -1,12 +1,18 @@
-import { connect, Socket } from 'node:net'
+import { connect, Socket, type AddressInfo, type Server } from 'node:net'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Link } from '../src/main/link'
 import type { Step } from '../src/core/show'
 import square from '../shows/quarter_square.json'
-import { frame, parseFrames, TCP_PORT } from '../src/core/protocol'
+import { frame, parseFrames } from '../src/core/protocol'
+
+// Use a system-assigned port, independent of any running copy of the app or OS port reservations.
+vi.mock('../src/core/protocol', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/core/protocol')>(),
+  TCP_PORT: 0,
+}))
 
 // A fake drone on the loopback address: nothing leaves this PC.
-const telemetry = (x: number, y: number, z: number, volts: number, running = 0, checksum = 0) => {
+const telemetry = (x: number, y: number, z: number, volts: number, running = 0, checksum = 0, id = [0x80, 0x84, 0x1a, 0x55]) => {
   const d = Buffer.alloc(21)
   d.writeInt16LE(y, 0)
   d.writeInt16LE(x, 2)
@@ -14,7 +20,7 @@ const telemetry = (x: number, y: number, z: number, volts: number, running = 0, 
   d[6] = Math.round(volts * 10)
   d[7] = running
   d.writeUInt16LE(checksum, 8)
-  d.set([0x80, 0x84, 0x1a, 0x55], 12)
+  d.set(id, 12)
   return frame([21, 0, 1, 8, ...d])
 }
 
@@ -28,13 +34,14 @@ const moveTo = (cell: number): Step[] => [{ kind: 'code', seconds: 1, args: { ce
 
 describe('Link', () => {
   const link = new Link()
+  const port = () => ((link as unknown as { server: Server }).server.address() as AddressInfo).port
   afterEach(async () => {
     vi.restoreAllMocks()
     await link.shutdown()
   })
 
-  async function connectDrone({ ip = IP, x = 40, y = 40, initialChecksum = 0, answer = true } = {}) {
-    const drone = connect({ port: TCP_PORT, host: IP, localAddress: ip })
+  async function connectDrone({ ip = IP, x = 40, y = 40, initialChecksum = 0, answer = true, greet = true, id = undefined as number[] | undefined } = {}) {
+    const drone = connect({ port: port(), host: IP, localAddress: ip })
     const seen: number[] = []
     const lastUploadFrame = vi.fn()
     let buf: Buffer = Buffer.alloc(0)
@@ -48,15 +55,17 @@ describe('Link', () => {
           checksum += f.data[6]
           if (f.data[0] === f.data[2]) {
             lastUploadFrame()
-            if (answer) drone.write(telemetry(x, y, 0, 7.9, 0, checksum))
+            if (answer) drone.write(telemetry(x, y, 0, 7.9, 0, checksum, id))
           }
         }
       }
     })
     let checksum = 0
     await new Promise((resolve, reject) => drone.once('connect', resolve).once('error', reject))
-    drone.write(telemetry(x, y, 0, 7.9, 0, initialChecksum))
-    await vi.waitFor(() => expect(link.state().drones.find((d) => d.ip === ip)).toMatchObject({ x, y, lost: false }))
+    if (greet) {
+      drone.write(telemetry(x, y, 0, 7.9, 0, initialChecksum, id))
+      await vi.waitFor(() => expect(link.state().drones.find((d) => d.ip === ip)).toMatchObject({ x, y, lost: false }))
+    }
     return { drone, seen, lastUploadFrame }
   }
 
@@ -74,7 +83,7 @@ describe('Link', () => {
     await link.start('127.0.0.1')
     expect(link.state().error).toBeNull()
 
-    const drone = connect(TCP_PORT, '127.0.0.1')
+    const drone = connect(port(), '127.0.0.1')
     const got: { group: number; id: number }[] = []
     let buf: Buffer = Buffer.alloc(0)
     drone.on('data', (c: Buffer) => {
@@ -96,7 +105,7 @@ describe('Link', () => {
 
   it('sends all_autoLand to connected drones on emergency', async () => {
     await link.start('127.0.0.1')
-    const drone = connect(TCP_PORT, '127.0.0.1')
+    const drone = connect(port(), '127.0.0.1')
     const seen: number[] = []
     drone.on('data', (c: Buffer) => parseFrames(c).frames.forEach((f) => seen.push(f.group * 256 + f.id)))
     await new Promise((r) => drone.once('connect', r))
@@ -310,7 +319,7 @@ describe('Link', () => {
 
   it('keeps a drone that went away until the archive is cleared', async () => {
     await link.start('127.0.0.1')
-    const drone = connect(TCP_PORT, '127.0.0.1')
+    const drone = connect(port(), '127.0.0.1')
     await new Promise((r) => drone.once('connect', r))
     drone.write(telemetry(40, 40, 0, 7.9))
     await wait(150)
@@ -320,5 +329,85 @@ describe('Link', () => {
     expect(link.state().drones[0]).toMatchObject({ lost: true })
     link.forgetLost()
     expect(link.state().drones).toHaveLength(0)
+  })
+
+  it.each(['moved', 'no fix', 'rollback'] as const)('05.01/03 rechecks the whole group and completes rollback (%s)', async (reason) => {
+    const [a, b] = await loadPair()
+    const write = Socket.prototype.write
+    vi.spyOn(Socket.prototype, 'write').mockImplementation(function (this: Socket, data, ...args: unknown[]) {
+      if (data instanceof Uint8Array && data[3] === 2 && data[4] === 8) {
+        if (this.remoteAddress === IP && reason !== 'rollback') {
+          const sent = Reflect.apply(write, this, [data]) as boolean
+          const [x, y] = reason === 'moved' ? [75, 40] : [0, 0]
+          a.drone.write(telemetry(x, y, 20, 7.9, 1, 3))
+          void vi.waitFor(() => expect(link.state().drones[0]).toMatchObject({ running: true, x, y }))
+            .then(() => (args[0] as () => void)())
+          return sent
+        }
+        if (this.remoteAddress === SECOND_IP && reason === 'rollback') throw new Error('write failed')
+      }
+      return Reflect.apply(write, this, [data, ...args]) as boolean
+    })
+    const result = await link.launch([IP, SECOND_IP], 150, async () => true)
+    const message = { moved: 'стоят слишком близко', 'no fix': 'нет позиции по коврику', rollback: SECOND_IP }[reason]
+    expect.soft(result).toMatchObject({ ok: false, message: expect.stringContaining(message) })
+    const closed = new Promise((resolve) => a.drone.once('close', resolve))
+    await link.shutdown()
+    await closed
+    expect.soft(a.seen.filter((id) => id === LAND)).toHaveLength(3)
+    expect(b.seen).not.toContain(START)
+  })
+
+  it('05.02 invalidates the loaded mission when its checksum changes after confirmation', async () => {
+    await link.start(IP)
+    const { drone, seen } = await connectDrone()
+    expect(await link.upload(IP, moveTo(13), 150)).toMatchObject({ ok: true })
+    link.arm(true)
+    const result = await link.launch([IP], 150, async () => {
+      drone.write(telemetry(41, 40, 0, 7.9, 0, 0))
+      await vi.waitFor(() => expect(link.state().drones[0].x).toBe(41))
+      return true
+    })
+    expect.soft(result).toMatchObject({ ok: false, message: expect.stringContaining('контрольная сумма') })
+    expect.soft(link.state()).toMatchObject({ armed: false, loaded: [] })
+    expect(seen).not.toContain(START)
+  })
+
+  it('05.03 completes all landing writes when shutdown follows the watcher', async () => {
+    await link.start(IP)
+    const { drone, seen } = await connectDrone()
+    expect(await link.upload(IP, moveTo(13), 150)).toMatchObject({ ok: true })
+    link.arm(true)
+    expect(await link.launch([IP], 150, async () => true)).toMatchObject({ ok: true })
+    drone.write(telemetry(40, 40, 10, 7.9, 1, 3))
+    await wait(150)
+    drone.write(telemetry(40, 40, 0, 7.9, 0, 3))
+    await vi.waitFor(() => expect(seen).toContain(LAND), { interval: 5 })
+    const closed = new Promise((resolve) => drone.once('close', resolve))
+    await link.shutdown()
+    await closed
+    expect(seen.filter((id) => id === LAND)).toHaveLength(3)
+  })
+
+  it('05.04 waits for telemetry and lands only a matching drone on the reused IP', async () => {
+    await link.start(IP)
+    const id = [1, 23, 4, 5]
+    const { drone } = await connectDrone({ id })
+    expect(await link.upload(IP, moveTo(13), 150)).toMatchObject({ ok: true })
+    link.arm(true)
+    expect(await link.launch([IP], 150, async () => true)).toMatchObject({ ok: true })
+    drone.destroy()
+    await vi.waitFor(() => expect(link.state().flying).toBe(false))
+    const other = await connectDrone({ greet: false })
+    await wait(250)
+    expect.soft(other.seen).not.toContain(LAND)
+    other.drone.write(telemetry(40, 40, 0, 7.9, 0, 0, [12, 3, 4, 5]))
+    await wait(250)
+    expect.soft(other.seen).not.toContain(LAND)
+    const matching = await connectDrone({ greet: false })
+    await wait(250)
+    expect.soft(matching.seen).not.toContain(LAND)
+    matching.drone.write(telemetry(40, 40, 0, 7.9, 0, 0, id))
+    await vi.waitFor(() => expect(matching.seen.filter((id) => id === LAND)).toHaveLength(3))
   })
 })

@@ -18,7 +18,7 @@ from bisect import bisect_left
 import struct
 from dataclasses import dataclass, field
 from itertools import combinations
-from math import atan2, cos, dist, pi, sin
+from math import atan2, cos, dist, isfinite, pi, sin, sqrt, tau
 from typing import List, Optional
 
 from .mission import (CELL_CM, CMD_AUTOLAND, CMD_CALIBRATE, CMD_CIRCLEALT, CMD_MOVEXY, CMD_MOVEXYZ, CMD_RGB, CMD_TAKEOFF, CMD_MOVEZ,
@@ -39,10 +39,32 @@ class ShowTooLarge(ValueError):
 class UploadUnsupported(Exception):
     """The drone's program contains steps whose wire layout is not verified on a live drone."""
 
+    def __init__(self, message, line=None):
+        super().__init__(message)
+        self.line = line
+
 
 def cell_xy(code):
     """QR cell number -> (x, y) in cm (cell centre order: col, row)."""
     return (code % GRID_W) * CELL_CM, (code // GRID_W) * CELL_CM
+
+
+def circle_geometry(step, x, y):
+    (ax, ay), (bx, by) = cell_xy(step.args["cell1"]), cell_xy(step.args["cell2"])
+    cx, cy = (ax + bx) / 2, (ay + by) / 2
+    radius = dist((x, y), (cx, cy))
+    sweep = (-1 if step.args["rotate"] == "cw" else 1) * pi * step.args.get("count", 1)
+    return cx, cy, radius, sweep
+
+
+def circle_extrema(step, x, y):
+    """XY extrema inside the arc, between its endpoints."""
+    cx, cy, radius, sweep = circle_geometry(step, x, y)
+    start = atan2(y - cy, x - cx)
+    for angle in (0, pi / 2, pi, 3 * pi / 2):
+        offset = (angle - start if sweep >= 0 else start - angle) % tau
+        if offset <= abs(sweep):
+            yield cx + radius * cos(angle), cy + radius * sin(angle)
 
 
 def _color(color):
@@ -60,6 +82,19 @@ def _color(color):
     if not all(0 <= v <= 255 for v in (r, g, b)):
         raise ValueError("Компоненты цвета должны быть от 0 до 255")
     return f"#{r:02x}{g:02x}{b:02x}", (r, g, b)
+
+
+def first_cell_move(steps):
+    """First move to a mat cell in the show, if there is one."""
+    return next((step for step in steps if step.kind in ("code", "code_z")), None)
+
+
+def _circle_direction(rotate):
+    if rotate in (0, 1):
+        return "cw" if rotate == 0 else "ccw"
+    if isinstance(rotate, str) and rotate.lower() in ("cw", "ccw"):
+        return rotate.lower()
+    raise ValueError("Направление круга должно быть cw, ccw, 0 или 1")
 
 
 def _caller_line():
@@ -123,15 +158,13 @@ class Drone:
         return self._add("set_z", seconds, z=float(z))
 
     def circle(self, count, cell1, cell2, seconds, rotate="cw"):
-        if rotate in (0, 1):
-            rotate = "cw" if rotate == 0 else "ccw"
+        rotate = _circle_direction(rotate)
         return self._add("circle", seconds, count=int(count), cell1=int(cell1),
                          cell2=int(cell2), rotate=rotate)
 
     def circle_z(self, cell1, cell2, dz, seconds, rotate="cw"):
         """Half turn while rising by dz cm."""
-        if rotate in (0, 1):
-            rotate = "cw" if rotate == 0 else "ccw"
+        rotate = _circle_direction(rotate)
         return self._add("circle_z", seconds, cell1=int(cell1), cell2=int(cell2),
                          dz=float(dz), rotate=rotate)
 
@@ -152,10 +185,13 @@ class Drone:
         return self._add("land", LAND_SECONDS)
 
     def _height(self):
-        """Height the drone has after the steps so far (takeoff, set_z or code_z), None before the takeoff."""
+        """Height after the steps so far, None before takeoff."""
+        dz = 0
         for s in reversed(self.steps):
             if s.kind in ("takeoff", "set_z", "code_z"):
-                return s.args["z"]
+                return s.args["z"] + dz
+            if s.kind == "circle_z":
+                dz += s.args["dz"]
         return None
 
     def land_on(self, cell, seconds=2, low=35):
@@ -194,11 +230,8 @@ class Drone:
                 # Per the app's own docs: the centre is the midpoint of the two
                 # cells and `count` is in half turns, so a drone orbits through
                 # its current position. Which way "cw" turns on the mat is a guess.
-                (ax, ay), (bx, by) = cell_xy(s.args["cell1"]), cell_xy(s.args["cell2"])
-                cx, cy = (ax + bx) / 2, (ay + by) / 2
-                r, a_start = dist((x, y), (cx, cy)), atan2(y - cy, x - cx)
-                turns = s.args.get("count", 1)
-                sweep = (-1 if s.args["rotate"] == "cw" else 1) * pi * turns
+                cx, cy, r, sweep = circle_geometry(s, x, y)
+                a_start = atan2(y - cy, x - cx)
                 dz = s.args.get("dz", 0.0)
                 n = max(8, int(s.seconds * 10))
                 for i in range(n):
@@ -253,12 +286,58 @@ class Drone:
 def _position(path, ends, t):
     if not path:
         return (0, 0, 0)
-    i = bisect_left(ends, t)
-    if i >= len(path):
+    if t >= ends[-1]:
         return path[-1][3]
-    t0, t1, p0, p1 = path[i][:4]
+    i = bisect_left(ends, t)
+    return _segment_position(path[i], t)
+
+
+def _segment_position(segment, t):
+    t0, t1, p0, p1 = segment[:4]
     k = 0 if t1 == t0 else (t - t0) / (t1 - t0)
     return tuple(a + (b - a) * k for a, b in zip(p0, p1))
+
+
+def _approach_path(path, end):
+    start, finish = (path[0][2], path[-1][3]) if path else ((0, 0, 0), (0, 0, 0))
+    segments = [s for s in path if s[0] < s[1]]
+    t = path[-1][1] if path else 0
+    if t < end:
+        segments.append((t, end, finish, finish))
+    return start, finish, segments
+
+
+TIME_EPSILON = 1e-9
+
+
+def _pair_approach(path_a, path_b, end_time):
+    start_a, finish_a, segments_a = path_a
+    start_b, finish_b, segments_b = path_b
+    best_sq, best_t = sum((x - y)**2 for x, y in zip(start_a, start_b)), 0.0
+    i = j = 0
+    while i < len(segments_a) and j < len(segments_b):
+        a, b = segments_a[i], segments_b[j]
+        lo, hi = max(a[0], b[0]), min(a[1], b[1])
+        # Both endpoints of a shared interval use the same side of every jump.
+        if hi - lo > TIME_EPSILON:
+            start = tuple(x - y for x, y in zip(_segment_position(a, lo), _segment_position(b, lo)))
+            end = tuple(x - y for x, y in zip(_segment_position(a, hi), _segment_position(b, hi)))
+            delta = tuple(y - x for x, y in zip(start, end))
+            length_sq = sum(v * v for v in delta)
+            # Minimize the squared length of the relative position on the shared interval.
+            k = min(1, max(0, -sum(x * v for x, v in zip(start, delta)) / length_sq)) if length_sq else 0
+            distance_sq = sum((x + k * v) ** 2 for x, v in zip(start, delta))
+            t = lo + (hi - lo) * k
+            if (distance_sq, t) < (best_sq, best_t):
+                best_sq, best_t = distance_sq, t
+        if a[1] <= b[1] + TIME_EPSILON:
+            i += 1
+        if b[1] <= a[1] + TIME_EPSILON:
+            j += 1
+    final_sq = sum((x - y)**2 for x, y in zip(finish_a, finish_b))
+    if final_sq < best_sq:
+        return sqrt(final_sq), end_time
+    return sqrt(best_sq), best_t
 
 
 class Show:
@@ -267,6 +346,8 @@ class Show:
         self.drones = {}
 
     def drone(self, number):
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise ValueError(f"Номер дрона должен быть целым числом от 1 (строка {_caller_line()})")
         return self.drones.setdefault(number, Drone(number))
 
     @property
@@ -285,20 +366,11 @@ class Show:
         return {n: _position(p, [s[1] for s in p], t) for n, p in paths.items()}
 
     def closest_approaches(self, step=0.1, top=5):
-        """Smallest 3D distance (cm) between each drone pair; worst `top` pairs."""
-        paths = self.paths()
-        ends = {n: [s[1] for s in p] for n, p in paths.items()}
+        """Exact minimum on the linear paths. `step` is retained for callers of the sampling API."""
         end = self.duration
-        best = {}
-        t = 0.0
-        while t <= end:
-            pos = {n: _position(paths[n], ends[n], t) for n in paths}
-            for a, b in combinations(sorted(pos), 2):
-                d = dist(pos[a], pos[b])
-                if d < best.get((a, b), (1e9, 0))[0]:
-                    best[(a, b)] = (d, t)
-            t += step
-        return sorted(((d, t, a, b) for (a, b), (d, t) in best.items()))[:top]
+        paths = {n: _approach_path(p, end) for n, p in self.paths().items()}
+        best = [(*_pair_approach(paths[a], paths[b], end), a, b) for a, b in combinations(sorted(paths), 2)]
+        return sorted(best, key=lambda p: (round(p[0] * 1e6), *p[1:]))[:top]
 
     def report(self):
         lines = [f"Шоу {self.name!r}: дронов {len(self.drones)}"]
@@ -319,16 +391,32 @@ def drone_to_mission(drone: Drone) -> Mission:
     """
     now, steps = 0, []
     height = None          # the height the drone has after the steps so far (None before the take-off)
+
+    def advance(t, line):
+        nonlocal now
+        now += t
+        if now > 0xFFFF:
+            raise UploadUnsupported(f"Шоу длиннее 6553 секунд (строка {line})", line)
+
+    def check_height(step, z, limit):
+        if z < 0:
+            raise UploadUnsupported(f"{step.kind} (строка {step.line}): высота ниже 0 см", step.line)
+        if not isfinite(z) or z > limit:
+            raise UploadUnsupported(f"{step.kind} (строка {step.line}): высота должна быть числом от 0 до {limit} см",
+                                    step.line)
+
     for s in drone.steps:
         if s.kind == "calibrate":
-            now += ticks(s.seconds)
+            advance(ticks(s.seconds), s.line)
             steps.append(MissionStep(CMD_CALIBRATE, now, bytes(12)))
         elif s.kind == "takeoff":
-            now += ticks(s.seconds)
+            check_height(s, s.args["z"], 0xffff)
+            advance(ticks(s.seconds), s.line)
             steps.append(MissionStep(CMD_TAKEOFF, now, z_data(s.args["z"])))
             height = s.args["z"]
         elif s.kind == "set_z":
-            now += ticks(s.seconds)
+            check_height(s, s.args["z"], 0xffff)
+            advance(ticks(s.seconds), s.line)
             steps.append(MissionStep(CMD_MOVEZ, now, z_data(s.args["z"])))
             height = s.args["z"]
         elif s.kind == "rgb":
@@ -337,12 +425,13 @@ def drone_to_mission(drone: Drone) -> Mission:
         elif s.kind == "code":
             if not 0 <= s.args["cell"] < GRID_CELLS:
                 raise UploadUnsupported(f"Клетка {s.args['cell']} (строка {s.line}) вне коврика 0-{GRID_CELLS - 1}")
-            now += ticks(s.seconds)
+            advance(ticks(s.seconds), s.line)
             steps.append(MissionStep(CMD_MOVEXY, now, xy_data(s.args["cell"])))
         elif s.kind == "code_z":
             if not 0 <= s.args["cell"] < GRID_CELLS:
                 raise UploadUnsupported(f"Клетка {s.args['cell']} (строка {s.line}) вне коврика 0-{GRID_CELLS - 1}")
-            now += ticks(s.seconds)
+            check_height(s, s.args["z"], 0x7fff)
+            advance(ticks(s.seconds), s.line)
             row, col = divmod(int(s.args["cell"]), GRID_W)
             data = struct.pack("<hhh", CELL_CM * row, CELL_CM * col, int(round(s.args["z"]))) + bytes(6)
             steps.append(MissionStep(CMD_MOVEXYZ, now, data))
@@ -357,8 +446,9 @@ def drone_to_mission(drone: Drone) -> Mission:
             # wire is ABSOLUTE (the DSL's dz is a rise: current height + dz)
             t = ticks(s.seconds)
             (r1, c1), (r2, c2) = divmod(int(s.args["cell1"]), GRID_W), divmod(int(s.args["cell2"]), GRID_W)
-            now += t
+            advance(t, s.line)
             height += s.args["dz"]
+            check_height(s, height, 0x7fff)
             data = struct.pack("<hhHhB", CELL_CM * (r1 + r2) // 2, CELL_CM * (c1 + c2) // 2, t, int(round(height)),
                                1 if s.args["rotate"] == "ccw" else 0) + bytes(3)
             steps.append(MissionStep(CMD_CIRCLEALT, now, data))

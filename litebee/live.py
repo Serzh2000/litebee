@@ -81,6 +81,7 @@ def yaw_frame(degrees: int, clockwise: bool = True) -> bytes:
 
 def height_frame(z_cm: int, max_height_cm: int = HARD_MAX_HEIGHT_CM) -> bytes:
     """"setHigh": fly to the height z (cm)."""
+    max_height_cm = min(HARD_MAX_HEIGHT_CM, max_height_cm)
     if isinstance(z_cm, bool) or not isinstance(z_cm, int) or not MIN_TAKEOFF_CM <= z_cm <= max_height_cm:
         raise SafetyError(f"Высота должна быть целым от {MIN_TAKEOFF_CM} до {max_height_cm} см, получено {z_cm!r}")
     return frame([7, 0, GROUP, ID_POSITION, 2, 0, 0, 0, 0, *struct.pack("<h", z_cm)])

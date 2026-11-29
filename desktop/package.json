@@ -12,7 +12,7 @@
     "start": "electron-vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "dist": "electron-vite build && electron-builder --win portable --config electron-builder.yml"
+    "dist": "npm run build && electron-builder --win portable --config electron-builder.yml"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",
@@ -27,7 +27,6 @@
     "@lezer/highlight": "^1.2.5",
     "codemirror": "^6.0.2",
     "lucide-react": "*",
-    "pyodide": "^314.0.7",
     "react": "*",
     "react-dom": "*",
     "three": "^0.170.0"
@@ -41,6 +40,7 @@
     "electron": "*",
     "electron-builder": "^26.18.0",
     "electron-vite": "*",
+    "pyodide": "^314.0.7",
     "typescript": "*",
     "vite": "*",
     "vitest": "*"

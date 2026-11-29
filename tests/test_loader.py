@@ -1,11 +1,12 @@
 """Running show source in a worker process: time limit, step limit, results across the boundary."""
 import os
+import subprocess
 import threading
 import time
 
 import pytest
 
-from litebee.loader import (SHOW_TIMEOUT_S, ShowLoadError, ShowRun, ShowTimeoutError, load_show,
+from litebee.loader import (SHOW_TIMEOUT_S, WORKER_START_TIMEOUT_S, ShowLoadError, ShowRun, ShowTimeoutError, load_show,
                             load_show_source, run_show_source)
 from litebee.show import MAX_SHOW_STEPS
 
@@ -38,6 +39,17 @@ def test_old_import_name_works_in_worker():
     assert show.name == "old" and show.drones[1].steps[0].args["z"] == 50
 
 
+def test_slow_worker_start_does_not_spend_the_show_deadline(monkeypatch):
+    popen = subprocess.Popen
+
+    def start_slowly(args, **kwargs):
+        boot = "import time; time.sleep(3.2); from litebee.show_worker import main; main()"
+        return popen([*args[:-2], "-c", boot], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", start_slowly)
+    assert load_show_source(HEAD + "d.rgb('green')\n", timeout=3).name == "t"
+
+
 def test_real_show_equals_in_process():
     path = os.path.join(ROOT, "shows", "my_dream.py")
     src = open(path, encoding="utf-8").read()
@@ -45,20 +57,20 @@ def test_real_show_equals_in_process():
 
 
 def test_infinite_loop_times_out_without_hanging():
-    t0 = time.time()
+    t0 = time.monotonic()
     with pytest.raises(ShowTimeoutError) as e:
         load_show_source(LOOP, timeout=1.0)
-    assert time.time() - t0 < 1.0 + 2
+    assert time.monotonic() - t0 < WORKER_START_TIMEOUT_S + 1.0 + 2
     assert str(e.value) == "Шоу выполняется дольше 1 с. Проверьте циклы в коде"
     assert isinstance(e.value, ShowLoadError)
 
 
 def test_default_limit_message_and_worker_is_killed():
     run = ShowRun(LOOP)                                          # default limit
-    t0 = time.time()
+    t0 = time.monotonic()
     with pytest.raises(ShowTimeoutError) as e:
         run.run()
-    assert time.time() - t0 < SHOW_TIMEOUT_S + 2
+    assert time.monotonic() - t0 < WORKER_START_TIMEOUT_S + SHOW_TIMEOUT_S + 2
     assert str(e.value) == "Шоу выполняется дольше 5 с. Проверьте циклы в коде"
     assert run._proc.poll() is not None                           # the worker process is gone
 
@@ -145,7 +157,7 @@ def test_cancel_kills_the_worker():
 def test_load_show_file_has_the_limit_too(tmp_path):
     p = tmp_path / "loop.py"
     p.write_text(LOOP, encoding="utf-8")
-    t0 = time.time()
+    t0 = time.monotonic()
     with pytest.raises(ShowTimeoutError):
         load_show(p, timeout=1.0)
-    assert time.time() - t0 < 3
+    assert time.monotonic() - t0 < WORKER_START_TIMEOUT_S + 1.0 + 2

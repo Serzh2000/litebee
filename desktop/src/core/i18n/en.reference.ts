@@ -81,7 +81,7 @@ export const EN_REFERENCE: [ru: string, en: string][] = [
   ['Время круга на дроне и в симуляции разное: на дроне count × seconds, в симуляции seconds', 'The time of a circle differs on the drone and in the simulation: count × seconds on the drone, seconds in the simulation'],
   ['Радиус — расстояние от текущей позиции дрона до центра', 'The radius is the distance from the current position of the drone to the centre'],
   ["Куда на коврике поворачивает 'cw', в симуляции угадано", "Which way 'cw' turns on the mat is a guess of the simulation"],
-  ['d.circle(2, 66, 77, 15)   # полный круг: 2 полукруга по 15 с на дроне', 'd.circle(2, 66, 77, 15)   # a full circle: 2 half circles of 15 s on the drone'],
+  ['d.code(25, 1)\nd.circle(2, 25, 27, 15)   # полный круг: 2 полукруга по 15 с на дроне', 'd.code(25, 1)\nd.circle(2, 25, 27, 15)   # a full circle: 2 half circles of 15 s on the drone'],
   ['Полкруга с подъёмом на dz', 'A half circle with a rise of dz'],
   ['Первая клетка центра', 'The first cell of the centre'],
   ['Вторая клетка центра', 'The second cell of the centre'],

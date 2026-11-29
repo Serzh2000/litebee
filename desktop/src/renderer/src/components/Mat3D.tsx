@@ -195,6 +195,27 @@ interface Fleet {
   plateKey: string
 }
 
+function disposeLabel(label: THREE.Sprite) {
+  label.material.map?.dispose()
+  label.material.dispose()
+}
+
+function disposeFleet(drone: Fleet) {
+  drone.led?.dispose()
+  ;(drone.shadow.material as THREE.Material).dispose()
+  disposeLabel(drone.plate)
+}
+
+function disposeMarker(group: THREE.Group) {
+  group.traverse((object) => {
+    if (object instanceof THREE.Sprite) disposeLabel(object)
+    if (object instanceof THREE.Mesh || object instanceof THREE.Line) {
+      object.geometry.dispose()
+      ;(object.material as THREE.Material).dispose()
+    }
+  })
+}
+
 export function Mat3D({ show, t, selected, onSelect, area, size, live = [], roles, onMove }: Props) {
   const [modelState, setModelState] = useState<'loading' | 'ready' | 'error'>('loading')
   const host = useRef<HTMLDivElement | null>(null)
@@ -207,7 +228,13 @@ export function Mat3D({ show, t, selected, onSelect, area, size, live = [], role
   useEffect(() => {
     const el = host.current
     if (!el) return
-    const renderer = new THREE.WebGLRenderer({ antialias: true })
+    let renderer: THREE.WebGLRenderer
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true })
+    } catch {
+      setModelState('error')
+      return
+    }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     renderer.outputColorSpace = THREE.SRGBColorSpace
     el.appendChild(renderer.domElement)
@@ -287,7 +314,7 @@ export function Mat3D({ show, t, selected, onSelect, area, size, live = [], role
         if (o.name === 'spin') spins.push(o)
         const mesh = o as THREE.Mesh
         if (mesh.isMesh && (mesh.material as THREE.Material).name === 'Opal LED diffuser') {
-          led = (mesh.material as THREE.MeshStandardMaterial).clone()
+          led ??= (mesh.material as THREE.MeshStandardMaterial).clone()
           mesh.material = led
         }
       })
@@ -467,12 +494,14 @@ export function Mat3D({ show, t, selected, onSelect, area, size, live = [], role
       for (const [n, f] of fleet) {
         if (!sh.drones.some((d) => d.number === n)) {
           scene.remove(f.group, f.shadow)
+          disposeFleet(f)
           fleet.delete(n)
         }
       }
       for (const [n, g] of ghosts) {
         if (!liveByNumber.has(n) || !sh.drones.some((d) => d.number === n)) {
           scene.remove(g)
+          ;(g.material as THREE.Material).dispose()
           ghosts.delete(n)
         }
       }
@@ -521,9 +550,11 @@ export function Mat3D({ show, t, selected, onSelect, area, size, live = [], role
         }
         m.group.position.set(d.x, 0, -d.y)
         const h = Math.max(d.z, 0)
-        m.dot.position.y = h
-        m.pole.geometry.dispose()
-        m.pole.geometry = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, h, 0)])
+        if (!m.pole.geometry.getAttribute('position') || m.dot.position.y !== h) {
+          m.dot.position.y = h
+          m.pole.geometry.dispose()
+          m.pole.geometry = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, h, 0)])
+        }
         m.tag.position.y = h + 14
         const level = batteryLevel(d.batteryV)
         const key = `${d.ip}|${level}|${th}`
@@ -539,6 +570,7 @@ export function Mat3D({ show, t, selected, onSelect, area, size, live = [], role
       for (const [ip, m] of markers) {
         if (!here.some((d) => d.ip === ip)) {
           scene.remove(m.group)
+          disposeMarker(m.group)
           markers.delete(ip)
         }
       }
@@ -562,8 +594,20 @@ export function Mat3D({ show, t, selected, onSelect, area, size, live = [], role
       renderer.domElement.removeEventListener('pointerdown', onDown, { capture: true })
       renderer.domElement.removeEventListener('pointermove', onMoveEvent)
       renderer.domElement.removeEventListener('pointerup', onUp)
+      for (const drone of fleet.values()) disposeFleet(drone)
+      for (const marker of markers.values()) disposeMarker(marker.group)
       for (const g of ghosts.values()) (g.material as THREE.Material).dispose()
       ghostGeo.dispose()
+      shadowGeo.dispose()
+      floor.material.map?.dispose()
+      floor.material.dispose()
+      floor.geometry.dispose()
+      route.material.dispose()
+      route.geometry.dispose()
+      ring.material.dispose()
+      ring.geometry.dispose()
+      cellMark.material.dispose()
+      cellMark.geometry.dispose()
       controls.dispose()
       renderer.dispose()
       el.removeChild(renderer.domElement)

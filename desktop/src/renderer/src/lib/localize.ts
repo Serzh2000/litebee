@@ -1,4 +1,5 @@
 import { getLang, tr } from '@core/i18n'
+import { pythonString } from '@core/project'
 
 const CYR = /[А-Яа-яЁё]/
 
@@ -14,7 +15,12 @@ export function localizeSource(source: string): string {
     .map((line) => {
       const comment = /^(\s*#\s?)(.*?)(\r?)$/.exec(line)
       if (comment && CYR.test(comment[2])) return comment[1] + tr(comment[2]) + comment[3]
-      return line.replace(/\bShow\('((?:[^'\\]|\\.)*)'\)/, (whole, name: string) => (CYR.test(name) ? `Show('${tr(name).replace(/'/g, "\\'")}')` : whole))
+      return line.replace(/\bShow\('((?:[^'\\]|\\.)*)'\)/, (whole, literal: string) => {
+        if (!CYR.test(literal)) return whole
+        const name = literal.replace(/\\(['\\])/g, '$1')
+        const translated = tr(name)
+        return translated === name ? whole : `Show(${pythonString(translated)})`
+      })
     })
     .join('\n')
 }

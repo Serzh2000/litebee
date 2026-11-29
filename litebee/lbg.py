@@ -5,8 +5,11 @@ calls (validated numbers only, so a hostile .lbg cannot inject code), which is
 then either rendered as Python source or applied to a Show directly.
 """
 import json
+import os
 import re
 import zipfile
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, List, Tuple
 
 from .mission import COLORS
@@ -15,8 +18,9 @@ from .show import Show
 PREFIX = "litebeeWingFormation_"
 # drone 1 starts on the green flag, the others on a broadcast from the previous drone
 HATS = ("event_whenflagclicked", "event_whenbroadcastreceived")
+APP_BLOCKS = {"flightNum", "clear", "missionSend", "missionStart"}
 
-Op = Tuple  # ("call", method, args) | ("repeat", times, [ops])
+Op = Tuple  # ("call", method, args) | ("repeat", times, [ops]) | ("circle_z", cell1, cell2, z, seconds, rotate)
 
 
 class LbgError(Exception):
@@ -65,22 +69,35 @@ def _walk(blocks, bid, out: List[Op]):
             out.append(("call", "rgb", (color,)))
         elif op == "code":
             out.append(("call", "code", (n("CODE"), n("TIME"))))
+        elif op == "codeS":
+            try:
+                cells = [int(c) for c in str(_raw(blocks, b, "CODES")).split()]
+            except ValueError:
+                raise LbgError("codeS: ожидался список целых номеров клеток") from None
+            if not cells:
+                raise LbgError("codeS: список клеток пуст")
+            out.append(("call", "code_s", (cells, n("TIME"))))
         elif op == "codeZ":
             out.append(("call", "code_z", (n("CODE"), n("Z"), n("TIME"))))
         elif op == "setZ":
             out.append(("call", "set_z", (n("Z"), n("TIME"))))
-        elif op == "circle":
+        elif op in ("circle", "circleZ"):
             rotate = _field(b, "ROTATE")
             if rotate not in ("cw", "ccw"):
                 raise LbgError(f"Неизвестное направление круга {rotate!r}")
-            out.append(("call", "circle", (n("COUNT"), n("CODE1"), n("CODE2"), n("TIME"), rotate)))
+            if op == "circle":
+                out.append(("call", "circle", (n("COUNT"), n("CODE1"), n("CODE2"), n("TIME"), rotate)))
+            else:
+                # Scratch stores a target altitude. The Show DSL takes the change over the half turn.
+                out.append(("circle_z", n("CODE1"), n("CODE2"), n("Z"), n("TIME"), rotate))
         elif op == "autoLand":
             out.append(("call", "land", ()))
         elif op == "control_repeat":
             body: List[Op] = []
             _walk(blocks, b["inputs"]["SUBSTACK"][1], body)
-            out.append(("repeat", n("TIMES"), body))
-        # flightNum, say, broadcast, wait, missionSend/Start ... are app-side
+            out.append(("repeat", int(n("TIMES")), body))
+        elif b["opcode"].startswith(PREFIX) and op not in APP_BLOCKS:
+            raise LbgError(f"Неподдерживаемый блок полёта: {op}")
         bid = b.get("next")
 
 
@@ -102,7 +119,12 @@ def parse_lbg(src) -> Tuple[str, List[Tuple[int, List[Op]]]]:
         start = next((bid for bid, b in blocks.items()
                       if isinstance(b, dict) and b["opcode"] in HATS), None)
         number = next((int(_number(_raw(blocks, b, "NUM"))) for b in blocks.values()
-                       if isinstance(b, dict) and b["opcode"] == PREFIX + "flightNum"), int(t["name"]))
+                       if isinstance(b, dict) and b["opcode"] == PREFIX + "flightNum"), None)
+        if number is None:
+            try:
+                number = int(t["name"])
+            except ValueError:
+                raise LbgError(f"Не удалось определить номер дрона: {t['name']!r}") from None
         ops: List[Op] = []
         if start is not None:
             _walk(blocks, blocks[start]["next"], ops)
@@ -110,13 +132,31 @@ def parse_lbg(src) -> Tuple[str, List[Tuple[int, List[Op]]]]:
     return _title(src), drones
 
 
-def _apply(drone, ops):
+def _new_height(method, args):
+    if method in ("takeoff", "set_z"):
+        return args[0]
+    if method == "code_z":
+        return args[1]
+    if method == "land":
+        return 0
+    return None
+
+
+def _apply(drone, ops, height=0):
     for op in ops:
         if op[0] == "call":
             getattr(drone, op[1])(*op[2])
+            z = _new_height(op[1], op[2])
+            if z is not None:
+                height = z
+        elif op[0] == "circle_z":
+            _, cell1, cell2, z, seconds, rotate = op
+            drone.circle_z(cell1, cell2, z - height, seconds, rotate)
+            height = z
         else:
-            for _ in range(int(op[1])):
-                _apply(drone, op[2])
+            for _ in range(op[1]):
+                height = _apply(drone, op[2], height)
+    return height
 
 
 def lbg_to_show(src) -> Show:
@@ -128,15 +168,25 @@ def lbg_to_show(src) -> Show:
     return show
 
 
-def _emit(ops, indent, out):
+def _has_circle_z(ops):
+    return any(op[0] == "circle_z" or (op[0] == "repeat" and _has_circle_z(op[2])) for op in ops)
+
+
+def _emit(ops, indent, out, track_height):
     pad = "    " * indent
     for op in ops:
         if op[0] == "call":
             out.append(f"{pad}d.{op[1]}({', '.join(repr(a) for a in op[2])})")
+            if track_height and (z := _new_height(op[1], op[2])) is not None:
+                out.append(f"{pad}height = {z!r}")
+        elif op[0] == "circle_z":
+            _, cell1, cell2, z, seconds, rotate = op
+            out.append(f"{pad}d.circle_z({cell1!r}, {cell2!r}, {z!r} - height, {seconds!r}, {rotate!r})")
+            out.append(f"{pad}height = {z!r}")
         else:
             out.append(f"{pad}for _ in range({op[1]!r}):")
             body = len(out)
-            _emit(op[2], indent + 1, out)
+            _emit(op[2], indent + 1, out, track_height)
             if len(out) == body:
                 out.append(f"{pad}    pass")
 
@@ -147,12 +197,24 @@ def lbg_to_source(src, import_line="from litebee import Show") -> str:
     out = [import_line, "", f"show = Show({title!r})", ""]
     for number, ops in drones:
         out.append(f"d = show.drone({number})")
-        _emit(ops, 0, out)
+        track_height = _has_circle_z(ops)
+        if track_height:
+            out.append("height = 0")
+        _emit(ops, 0, out, track_height)
         out.append("")
     out += ["if __name__ == '__main__':", "    print(show.report())", ""]
     return "\n".join(out)
 
 
 def convert(src, dst, import_line="from litebee import Show"):
-    with open(dst, "w", encoding="utf-8") as f:
-        f.write(lbg_to_source(src, import_line))
+    source = lbg_to_source(src, import_line)
+    destination = Path(dst)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=destination.parent, delete=False) as f:
+            temporary = Path(f.name)
+            f.write(source)
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useModalFocus } from '../state/useModalFocus'
 import { Search, X } from 'lucide-react'
 import {
@@ -18,7 +18,7 @@ import { MAX_DRONES } from '@core/project'
 import { CATALOG } from '../data/shows'
 import { ShowThumb } from './ShowThumb'
 import './NewProjectWizard.css'
-import { plural, tr } from '@core/i18n'
+import { getLang, plural, subscribeLang, tr } from '@core/i18n'
 
 interface Props {
   onCancel: () => void
@@ -48,6 +48,7 @@ export function NewProjectWizard({ onCancel, onBlank, onExample, initialTab = 'e
   const [picked, setPicked] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [count, setCount] = useState('4')
+  const lang = useSyncExternalStore(subscribeLang, getLang)
 
   useEffect(() => {
     const esc = (e: KeyboardEvent) => e.key === 'Escape' && (e.stopPropagation(), onCancel())
@@ -56,7 +57,7 @@ export function NewProjectWizard({ onCancel, onBlank, onExample, initialTab = 'e
   }, [onCancel])
 
   const opts = useMemo(() => options(CATALOG), [])
-  const shown = useMemo(() => filterCatalog(CATALOG, filters), [filters])
+  const shown = useMemo(() => filterCatalog(CATALOG, filters), [filters, lang])
   // The pick goes away with the filters that hid it.
   const current = shown.find((s) => s.id === picked) ?? null
 

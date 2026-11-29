@@ -8,20 +8,22 @@ import { tr } from '@core/i18n'
 export function LinkChip({ link }: { link: Link }) {
   const [open, setOpen] = useState(false)
   const box = useRef<HTMLDivElement | null>(null)
+  const { refreshAdapters } = link
 
   useEffect(() => {
     if (!open) return
+    void refreshAdapters()
     const away = (e: MouseEvent) => {
       if (box.current && !box.current.contains(e.target as Node)) setOpen(false)
     }
     const esc = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false)
     document.addEventListener('mousedown', away)
-    document.addEventListener('keydown', esc)
+    document.addEventListener('keydown', esc, true)
     return () => {
       document.removeEventListener('mousedown', away)
-      document.removeEventListener('keydown', esc)
+      document.removeEventListener('keydown', esc, true)
     }
-  }, [open])
+  }, [open, refreshAdapters])
 
   if (!link.available) {
     return (

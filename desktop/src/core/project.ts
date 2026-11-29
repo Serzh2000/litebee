@@ -59,10 +59,13 @@ export function newProject(name: string, count: number): ShowData {
   return { name: name.trim() || 'Новый проект', drones }
 }
 
+export const pythonString = (text: string): string =>
+  "'" + text.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r/g, '\\r').replace(/\n/g, '\\n') + "'"
+
 /** The Python source of a new project: the same steps as newProject, written the way a person writes a show. */
 export function newSource(name: string, count: number): string {
   const n = Math.min(Math.max(Math.round(count), 1), MAX_DRONES)
-  const title = (name.trim() || 'Новый проект').replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+  const title = pythonString(name.trim() || 'Новый проект')
   const colors = ['green', 'blue', 'yellow', 'red', 'cyan']
   const starts = startCells(n)
   const blocks = Array.from({ length: n }, (_, i) => {
@@ -80,7 +83,7 @@ export function newSource(name: string, count: number): string {
       'd.land()',
     ].join('\n')
   })
-  return `from litebee_show import Show\n\nshow = Show('${title}')\n\n${blocks.join('\n\n')}\n`
+  return `from litebee_show import Show\n\nshow = Show(${title})\n\n${blocks.join('\n\n')}\n`
 }
 
 export const serializeProject = (data: ShowData): string => JSON.stringify(data, null, 2) + '\n'

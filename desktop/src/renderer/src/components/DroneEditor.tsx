@@ -1,5 +1,5 @@
 import { useEffect, useImperativeHandle, useMemo, useRef, type Ref } from 'react'
-import { joinDrones, splitDrones } from '@core/sections'
+import { joinDrones, splitDrones, type Sections } from '@core/sections'
 import type { Project } from '../App'
 import { CodeEditor, type CodeEditorHandle } from './CodeEditor'
 import './DroneEditor.css'
@@ -7,7 +7,8 @@ import { tr } from '@core/i18n'
 
 interface Props {
   project: Project
-  drone: number
+  drone: number | null
+  historyDrone?: number | null
   marks: { line: number; level: 'error' | 'warning' | 'info'; message: string }[]
   /** the handle the rest of the app uses; its lines are lines of the whole text, this maps them onto the drone */
   editor: Ref<CodeEditorHandle>
@@ -19,12 +20,17 @@ interface Props {
 }
 
 /**
- * The program of ONE drone. The project is still one text under the hood, but it is never shown whole: the editor holds
- * the block of the drone that was picked on the scene and writes its changes back into the right place. A text that
- * cannot be cut by drone (a loop makes the drones) is shown whole, with a note, because there is nothing to cut.
+ * The editor shows a selected drone's section or the whole project when a section is unavailable.
  */
-export function DroneEditor({ project, drone, marks, editor, onSource, now, goto, onGotoDone }: Props) {
-  const split = useMemo(() => splitDrones(project.source), [project.source])
+export function DroneEditor({ project, drone, historyDrone = drone, marks, editor, onSource, now, goto, onGotoDone }: Props) {
+  const lastEdit = useRef<{ drone: number; source: string; split: Sections } | null>(null)
+  const split = useMemo(() => {
+    if (drone === null) return null
+    const edit = lastEdit.current
+    // A temporarily invalid header still belongs to the same section.
+    if (edit?.drone === drone && edit.source === project.source) return edit.split
+    return splitDrones(project.source)
+  }, [drone, project.source])
   const section = split?.sections.find((s) => s.number === drone) ?? null
   const inner = useRef<CodeEditorHandle | null>(null)
 
@@ -46,7 +52,6 @@ export function DroneEditor({ project, drone, marks, editor, onSource, now, goto
     reveal: (line) => {
       if (inView(line)) inner.current?.reveal(line - shift)
     },
-    insert: (text) => inner.current?.insert(text),
     replace: (text) => onSource(text),
   }))
 
@@ -55,16 +60,33 @@ export function DroneEditor({ project, drone, marks, editor, onSource, now, goto
     inner.current?.reveal(goto - shift)
     onGotoDone()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [goto, section?.number])
+  }, [goto, section?.number, shift])
 
   const value = section ? section.text : project.source
-  const change = (text: string) => onSource(section && split ? joinDrones(split, section.number, text) : text)
+  const sectionStart = useMemo(() => section
+    ? project.source.split(/\r?\n/).slice(0, section.line - 1).reduce((offset, line) => offset + line.length + 1, 0)
+    : undefined, [project.source, section])
+  const change = (text: string) => {
+    if (!section || !split) {
+      lastEdit.current = null
+      onSource(text)
+      return
+    }
+    const source = joinDrones(split, section.number, text)
+    const lines = text ? text.split('\n').length - Number(text.endsWith('\n')) : 0
+    const delta = lines - section.lines
+    const sections = split.sections.map((s) => s === section
+      ? { ...s, text, lines }
+      : { ...s, line: s.line > section.line ? s.line + delta : s.line })
+    lastEdit.current = { drone: section.number, source, split: { ...split, sections } }
+    onSource(source)
+  }
 
   return (
-    <div className="deditor" aria-label={tr('Программа дрона {n}', { n: drone })}>
-      {!section && <p className="deditor-note">{tr('Дроны этого шоу создаёт общий цикл, поэтому код показан целиком.')}</p>}
+    <div className="deditor" aria-label={drone === null ? tr('Код шоу на Python') : tr('Программа дрона {n}', { n: drone })}>
+      {drone !== null && !section && <p className="deditor-note">{tr('Дроны этого шоу создаёт общий цикл, поэтому код показан целиком.')}</p>}
       <div className="deditor-box">
-        <CodeEditor key={`${project.key}:${drone}`} ref={inner} value={value} onChange={change} marks={tabMarks} now={tabNow} follow />
+        <CodeEditor key={`${project.key}:${historyDrone}`} ref={inner} value={value} sectionStart={sectionStart} onChange={change} marks={tabMarks} now={tabNow} follow={drone !== null} />
       </div>
     </div>
   )

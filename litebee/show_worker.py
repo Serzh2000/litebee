@@ -1,6 +1,6 @@
 """Worker process of litebee.loader: runs show source and prints the result as JSON.
 
-Started as `python -m litebee.show_worker`; reads {"source", "filename", "timeout"}
+Started as `python -m litebee.show_worker`; signals readiness and then reads {"source", "filename", "timeout"}
 as JSON from stdin and writes RESULT_MARK + JSON ({"ok": show data} or
 {"error": message, "line": n}) to stdout. Output of the user's own code goes to
 stderr, so it cannot corrupt the result. The parent kills this process on timeout;
@@ -21,7 +21,9 @@ def _watchdog(seconds):
 def main():
     out = sys.stdout.buffer
     sys.stdout = sys.stderr
-    from litebee.loader import RESULT_MARK, ShowLoadError, run_show_source, show_to_data
+    from litebee.loader import READY_MARK, RESULT_MARK, ShowLoadError, run_show_source, show_to_data
+    out.write(READY_MARK)
+    out.flush()
     try:
         req = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         if req.get("timeout"):

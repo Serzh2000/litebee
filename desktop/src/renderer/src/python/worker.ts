@@ -31,7 +31,10 @@ def run(source, filename):
                 line = tb.tb_lineno
             tb = tb.tb_next
         where = f" (строка {line})" if line else ""
-        return json.dumps({"error": f"{type(e).__name__}: {e}{where}", "line": line})
+        message = str(e)
+        if message.endswith(where):
+            where = ""
+        return json.dumps({"error": f"{type(e).__name__}: {message}{where}", "line": line})
     finally:
         sys.modules.pop("litebee_show", None)
     show = ns.get("show")

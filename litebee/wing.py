@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
 from .remote import DataPackage, RemoteError, RemoteLink, to_remote
-from .safety import MIN_VOLTS, SafetyError, check_land_flag
+from .safety import SafetyError, check_land_flag, validate_min_volts
 
 MSG_CALIBRATE, MSG_TAKEOFF, MSG_LAND, MSG_MODE, MSG_POSITION = 10, 16, 17, 29, 30
 MODE_HOLD = 2
@@ -125,21 +125,20 @@ class WingTiming:
 DEFAULT_TIMING = WingTiming()
 
 
-def check_plan(moves: List[Tuple[int, int]]):
+def check_plan(moves: List[Tuple[int, int]], speed_cm_s: int = DEFAULT_SPEED_CM_S):
     if not moves:
         raise SafetyError("В плане нет ни одного шага движения")
     if len(moves) > MAX_MOVES:
         raise SafetyError(f"В плане {len(moves)} шагов, допускается не больше {MAX_MOVES}")
     for right, forward in moves:
-        plan_move(right, forward)                     # validates each number
+        plan_move(right, forward, speed_cm_s)
 
 
 class WingFlight:
     def __init__(self, link: RemoteLink, *, land_flag: Optional[str] = None, min_volts: float = DEFAULT_MIN_VOLTS,
                  hover_cm: int = DEFAULT_HOVER_CM, speed_cm_s: int = DEFAULT_SPEED_CM_S,
                  timing: Optional[WingTiming] = None, log: Callable[[str], None] = print):
-        if min_volts < MIN_VOLTS:
-            raise SafetyError(f"Порог батареи нельзя ставить ниже {MIN_VOLTS} В")
+        validate_min_volts(min_volts)
         height_msg(hover_cm)                          # validates
         plan_move(0, 10, speed_cm_s)                  # validates the speed
         self.hover_cm = hover_cm
@@ -148,11 +147,18 @@ class WingFlight:
         self.land_flag = land_flag
         self.min_volts = min_volts
         self.timing = timing or DEFAULT_TIMING
-        self.log = log
+        self._logger = log
         self.airborne = False
         self.landed = False
         self._last_count = 0
         self._last_change = None
+
+    def log(self, message: str):
+        try:
+            self._logger(message)
+        except OSError:
+            # An unavailable log must not interrupt flight commands, including landing.
+            pass
 
     # ---- checks ----------------------------------------------------------------------------------------
 
@@ -187,16 +193,18 @@ class WingFlight:
         if self.land_flag and os.path.exists(self.land_flag):
             raise FlightAbort("появился файл LAND_NOW")
         now = link._clock()
-        if self._last_change is None or link.data_count != self._last_count:
+        d = link.last_data
+        if self._last_change is None:
+            self._last_change = now
+        if d is not None and not d.is_empty and link.data_count != self._last_count:
             self._last_count, self._last_change = link.data_count, now
         elif now - self._last_change > SILENCE_S:
             raise FlightAbort("поток данных остановился")
-        d = link.last_data
-        if d is None:
+        if d is None or d.is_empty:
             return
         if abs(d.roll_deg) > ABORT_TILT_DEG or abs(d.pitch_deg) > ABORT_TILT_DEG:
             raise FlightAbort(f"наклон {d.roll_deg}°/{d.pitch_deg}°: дрон перевернулся или сильно накренился")
-        if 0 < d.voltage < ABORT_VOLTS:
+        if d.voltage < ABORT_VOLTS:
             raise FlightAbort(f"батарея упала до {d.voltage:.1f} В")
         if d.pos[2] > CEILING_CM:
             raise FlightAbort(f"высота {d.pos[2]} см выше потолка {CEILING_CM} см")
@@ -244,7 +252,7 @@ class WingFlight:
 
     def fly(self, moves: List[Tuple[int, int]]):
         """Calibrate, take off, hold, make the moves one by one, land. Always lands, also on any failure."""
-        check_plan(moves)
+        check_plan(moves, self.speed_cm_s)
         t = self.timing
         self.preflight()
         self.log("Проверки пройдены, дрон связан, лежит ровно")

@@ -25,6 +25,7 @@ the row axis (y), the second the column axis (x). t_end is the cumulative END ti
 """
 import struct
 from dataclasses import dataclass, field
+from math import floor
 from typing import List
 
 from .protocol import frame
@@ -117,6 +118,8 @@ class Mission:
 
     def frames(self) -> List[bytes]:
         total = len(self.steps)
+        if total > 255:
+            raise ValueError("В миссию помещается не больше 255 шагов")
         out = []
         for i, s in enumerate(self.steps, 1):
             step = [total, 0, i, 0, s.t_end & 255, s.t_end >> 8, s.cmd, *s.data]
@@ -193,8 +196,8 @@ def xy_data(cell) -> bytes:
 
 
 def cell_from_xy(x, y):
-    """Cell under a position in cm (round(x/40) + 12 * round(y/40)), None when off the mat."""
-    col, row = round(x / CELL_CM), round(y / CELL_CM)
+    """Cell under a position in cm. Midpoints go to the higher index, as in Electron."""
+    col, row = floor(x / CELL_CM + 0.5), floor(y / CELL_CM + 0.5)
     return col + GRID_W * row if 0 <= col < GRID_W and 0 <= row < GRID_W else None
 
 

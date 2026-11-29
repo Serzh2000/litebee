@@ -16,6 +16,7 @@ from fake_drone import FakeDrone, free_port  # noqa: E402
 from app import theme  # noqa: E402
 from app.main_window import MainWindow, TEMPLATE, ru_plural  # noqa: E402
 from app.session import FlightController  # noqa: E402
+from litebee.loader import WORKER_START_TIMEOUT_S  # noqa: E402
 from litebee.mission import HARD_MAX_HEIGHT_CM  # noqa: E402
 
 
@@ -136,7 +137,7 @@ def test_full_gui_flow_with_fake_drone(win, qapp):
         assert not win.start_button.isEnabled() and "Загрузить" in win.start_button.toolTip()
         win.upload_button.click()
         assert pump(qapp, lambda: HOST in win.controller.loaded and not win.controller.busy)
-        assert drone.checksum == win.controller.loaded[HOST].checksum
+        assert drone.checksum == win.controller.loaded[HOST].mission.checksum
         assert pump(qapp, lambda: "Взвести" in win.start_button.toolTip())      # the window refreshes after busy_changed
         assert not win.start_button.isEnabled()
         assert drone.starts == []
@@ -166,6 +167,53 @@ def test_start_refuses_when_not_armed(win, qapp):
         win.controller.start(HOST)                         # armed is False: must be refused
         win.confirm_start = lambda *a: pytest.fail("must not ask")
         assert drone.starts == [] and not win.controller.flying
+
+
+@pytest.mark.parametrize("case", ["foreign", "checksum", "close", "edited", "role"])
+def test_round5_qt_uses_only_its_current_verified_mission(win, qapp, case):
+    win.show_timeout = 15
+    port = free_port()
+    with FakeDrone(port, time_scale=0.2) as drone:
+        win.new_show()
+        win.editor.setPlainText("from litebee import Show\nshow = Show('review')\n"
+                                "d = show.drone(1)\nd.rgb('red')\n"
+                                + ("show.drone(2).rgb('blue')\n" if case == "role" else ""))
+        assert win.check(), win.last_report
+        assert win.connect_link(HOST, [HOST], port, drone.udp_port)
+        assert pump(qapp, lambda: win.controller.view(HOST).volts and win.upload_button.isEnabled())
+        win.upload()
+        assert pump(qapp, lambda: HOST in win.controller.loaded and not win.controller.busy)
+        win.arm_box.setChecked(True)
+        assert win.start_button.isEnabled()
+        if case == "edited":
+            win.editor.appendPlainText("# новая версия")
+            assert win.check()
+            assert not win.start_button.isEnabled()
+        elif case == "role":
+            card = win.drones_panel.cards[HOST]
+            card.role.setCurrentIndex(card.role.findData(2))
+            assert card.role_number() == 2
+            assert not win.start_button.isEnabled()
+        else:
+            if case == "foreign":
+                drone.running = 1
+                drone._run_end = time.time() + 30
+                assert pump(qapp, lambda: win.controller.view(HOST).running)
+            elif case == "checksum":
+                old = drone.checksum
+                drone.steps.clear()
+                assert pump(qapp, lambda: win.controller.link.get(HOST).snapshot().checksum != old)
+            win.confirm_start = lambda *_: True
+            win.start()
+            if case == "close":
+                assert drone.wait_for(lambda: len(drone.starts) == 1)
+                win.close()
+                assert drone.wait_for(lambda: drone.lands >= 3, timeout=0.5)
+            else:
+                assert pump(qapp, lambda: not win.controller.busy)
+                assert drone.starts == [] and drone.lands == 0
+                if case == "checksum":
+                    assert HOST not in win.controller.loaded
 
 
 def test_emergency_button_lands_armed_drone(win, qapp):
@@ -329,7 +377,7 @@ def test_limit_flows_into_upload_and_start(win, qapp):
         assert pump(qapp, lambda: win.upload_button.isEnabled())
         win.upload_button.click()
         assert pump(qapp, lambda: HOST in win.controller.loaded and not win.controller.busy)       # 160 cm accepted at limit 170
-        assert win.controller.loaded[HOST].max_height_cm == 160
+        assert win.controller.loaded[HOST].mission.max_height_cm == 160
         win.arm_box.setChecked(True)
         win.limit_spin.setValue(150)                                    # lowered after the upload
         assert not win.start_button.isEnabled()                         # a new check is needed
@@ -372,9 +420,9 @@ def test_check_timeout_keeps_window_responsive(win, qapp):
     win.new_show()
     win.show_timeout = 1.0
     win.editor.setPlainText(LOOP)
-    t0 = time.time()
+    t0 = time.monotonic()
     win.check_button.click()
-    assert time.time() - t0 < 0.5                       # the click returned at once: no blocking
+    assert time.monotonic() - t0 < 0.5                  # the click returned at once: no blocking
     assert win._checking and not win.check_button.isEnabled()
     assert win.check_button.text() == "Проверяю…"
     assert not win.upload_button.isEnabled() and "Идёт проверка" in win.upload_button.toolTip()
@@ -383,15 +431,17 @@ def test_check_timeout_keeps_window_responsive(win, qapp):
     timer = QTimer()
     timer.timeout.connect(lambda: ticks.append(1))
     timer.start(20)
-    assert pump(qapp, lambda: not win._checking, 6)
+    deadline = WORKER_START_TIMEOUT_S + win.show_timeout + 2
+    assert pump(qapp, lambda: not win._checking, deadline)
     timer.stop()
-    assert time.time() - t0 < 1.0 + 2 + 1               # limit + 2 s (+1 s for the slow test machine)
+    assert time.monotonic() - t0 < deadline
     assert len(ticks) >= 10                             # the event loop kept running meanwhile
     assert win.check_button.isEnabled() and win.check_button.text() == "Проверить"
     assert win.has_errors and win.show_obj is None
     assert win.problems[0][:2] == ("error", "Шоу выполняется дольше 1 с. Проверьте циклы в коде")
     assert win.problem_list.item(0).text().endswith("Проверьте циклы в коде")
     assert "дольше 1 с" in win.last_report
+    win.show_timeout = 5                               # validate recovery with the regular worker deadline
     win.editor.setPlainText("from litebee import Show\nshow = Show('ok')\nshow.drone(1).takeoff(60, 2)\n")
     assert win.check() is True and win.show_obj.name == "ok"        # the window recovers
 
@@ -400,9 +450,9 @@ def test_check_timeout_message_with_default_limit_text(win, qapp):
     win.new_show()
     win.show_timeout = 5.0
     win.editor.setPlainText(LOOP)
-    t0 = time.time()
+    t0 = time.monotonic()
     assert win.check() is False
-    assert time.time() - t0 < 5 + 2
+    assert time.monotonic() - t0 < WORKER_START_TIMEOUT_S + win.show_timeout + 2
     assert win.problems[0][1] == "Шоу выполняется дольше 5 с. Проверьте циклы в коде"
 
 
@@ -414,7 +464,7 @@ def test_second_click_during_check_does_nothing(win, qapp):
     run = win._check_run
     win.start_check()
     assert win._check_run is run
-    assert pump(qapp, lambda: not win._checking, 6)
+    assert pump(qapp, lambda: not win._checking, WORKER_START_TIMEOUT_S + win.show_timeout + 2)
 
 
 def test_new_document_cancels_running_check(win, qapp):
@@ -518,7 +568,7 @@ def test_cell_move_show_uploads_starts_and_the_dialog_names_the_cell(win, qapp):
         assert pump(qapp, lambda: win.upload_button.isEnabled())
         win.upload_button.click()
         assert pump(qapp, lambda: HOST in win.controller.loaded and not win.controller.busy)
-        mission = win.controller.loaded[HOST]
+        mission = win.controller.loaded[HOST].mission
         assert drone.checksum == mission.checksum == 6 and mission.has_moves
         summary = win.start_summary(mission, HOST)
         assert any(line.startswith("Дрон на клетке 96") and "к клетке 97" in line for line in summary)
@@ -564,3 +614,127 @@ def test_circle_is_still_not_uploadable(win, qapp):
             win.upload()
             assert drone.steps == {} and "Загрузка невозможна" in win.log_view.toPlainText()
             win.controller.disconnect_link()
+
+
+def test_02_changing_qt_connection_lands_the_started_drone(win, qapp):
+    from litebee.mission import hop_mission
+
+    port = free_port()
+    ctl = win.controller
+    with FakeDrone(port, time_scale=0.2) as drone:
+        ctl.connect_link(HOST, [HOST], port, drone.udp_port)
+        assert pump(qapp, lambda: ctl.view(HOST).volts)
+        ctl.upload(HOST, hop_mission(80, 1))
+        assert pump(qapp, lambda: not ctl.busy and HOST in ctl.loaded)
+        ctl.set_armed(True)
+        ctl.start(HOST)
+        assert drone.wait_for(lambda: drone.starts)
+        ctl.connect_link(HOST, [HOST], free_port(), drone.udp_port)
+        assert drone.wait_for(lambda: drone.lands == 3, timeout=0.5)
+
+
+@pytest.mark.parametrize("rearm", [False, True])
+def test_03_qt_refuses_same_checksum_on_replacement_before_poll(win, qapp, rearm):
+    from litebee.mission import rgb_mission
+
+    port = free_port()
+    ctl = win.controller
+    with FakeDrone(port) as drone:
+        ctl.connect_link(HOST, [HOST], port, drone.udp_port)
+        old = ctl.link.wait_for(HOST, 3)
+        assert drone.wait_for(lambda: old.snapshot())
+        ctl.upload(HOST, rgb_mission(255, 0, 0))
+        assert drone.wait_for(lambda: not ctl.busy and HOST in ctl.loaded)
+        ctl.set_armed(True)
+        with FakeDrone(port, id_bytes=(12, 3, 4, 5), auto_connect=False) as other:
+            other.steps = {1: rgb_mission(0, 0, 255).frames()[0][5:24]}
+            other._connect(HOST)
+            assert other.wait_for(lambda: ctl.link.get(HOST) is not old and ctl.link.get(HOST).snapshot()
+                                  and ctl.link.get(HOST).snapshot().checksum == 50)
+            if rearm:
+                ctl.set_armed(True)
+            ctl.start(HOST)
+            assert not other.wait_for(lambda: other.starts, timeout=0.4)
+            assert HOST not in ctl.loaded
+            assert not ctl.armed
+
+
+def test_08_qt_shutdown_waits_for_explicit_emergency_without_a_flight(win, qapp):
+    port = free_port()
+    ctl = win.controller
+    with FakeDrone(port) as drone:
+        ctl.connect_link(HOST, [HOST], port, drone.udp_port)
+        assert pump(qapp, lambda: ctl.view(HOST).volts)
+        ctl.emergency()
+        ctl.shutdown()
+        assert drone.wait_for(lambda: drone.lands == 3, timeout=0.5)
+
+
+def test_09_qt_reports_a_flight_that_never_reports_running(win, qapp):
+    from dataclasses import replace
+    from litebee.mission import Mission, MissionStep, CMD_TAKEOFF, z_data
+
+    port = free_port()
+    ctl = win.controller
+    ctl.timing = replace(FAST, run_margin=0.15)
+    messages = []
+    ctl.log.connect(messages.append)
+    with FakeDrone(port) as drone:
+        drone._begin_run = lambda: None
+        ctl.connect_link(HOST, [HOST], port, drone.udp_port)
+        assert pump(qapp, lambda: ctl.view(HOST).volts)
+        ctl.upload(HOST, Mission([MissionStep(CMD_TAKEOFF, 1, z_data(50))]))
+        assert pump(qapp, lambda: not ctl.busy and HOST in ctl.loaded)
+        ctl.set_armed(True)
+        ctl.start(HOST)
+        assert pump(qapp, lambda: not ctl.busy and drone.lands == 3)
+        assert any(HOST in message and "время ожидания" in message.lower() for message in messages)
+
+
+@pytest.mark.parametrize("when", ["upload", "start"])
+def test_11_qt_uses_the_requested_battery_threshold(win, qapp, when):
+    from litebee.mission import hop_mission
+
+    port = free_port()
+    ctl = win.controller
+    with FakeDrone(port, volts=7.2 if when == "upload" else 8) as drone:
+        ctl.connect_link(HOST, [HOST], port, drone.udp_port)
+        assert pump(qapp, lambda: ctl.view(HOST).volts)
+        ctl.upload(HOST, hop_mission(80, 1), min_volts=7.5)
+        assert pump(qapp, lambda: not ctl.busy)
+        if when == "upload":
+            assert drone.cleared == 0
+        else:
+            assert HOST in ctl.loaded
+            drone.volts = 7.2
+            assert pump(qapp, lambda: ctl.view(HOST).volts == 7.2)
+            ctl.set_armed(True)
+            ctl.start(HOST)
+            assert pump(qapp, lambda: not ctl.busy)
+            assert drone.starts == []
+        assert "7.5 В" in ctl.errors[HOST]
+
+
+def test_12_qt_uses_code_z_as_the_first_cell(win, qapp):
+    port = free_port()
+    with FakeDrone(port, fix=(40, 40)) as drone:
+        source = CODE_TEXT.replace("d.code(97, 4)", "d.code_z(13, 80, 2)\nd.code(22, 8)")
+        connect_with_code_show(win, qapp, drone, port, source)
+        assert win._upload_block_reason() is None
+
+
+def test_18_qt_recheck_invalidates_changed_packed_steps_with_same_checksum(win, qapp):
+    from litebee.loader import run_show_source
+
+    port = free_port()
+    text = "from litebee import Show\nshow = Show('review')\nd = show.drone(1)\nd.rgb('red')\n"
+    with FakeDrone(port) as drone:
+        connect_with_code_show(win, qapp, drone, port, text)
+        win.upload()
+        assert pump(qapp, lambda: not win.controller.busy and HOST in win.controller.loaded)
+        win.arm_box.setChecked(True)
+        win._apply_check("ok", run_show_source(text), text)
+        assert win.start_button.isEnabled()
+        win._apply_check("ok", run_show_source(text.replace("'red'", "'blue'")), text)
+        assert not win.start_button.isEnabled()
+        assert HOST not in win.controller.loaded

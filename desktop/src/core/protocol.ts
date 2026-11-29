@@ -114,7 +114,7 @@ export function decodeTelemetry(data: Buffer): Telemetry | null {
     batteryV: data[6] / 10,
     running: data[7],
     checksum: data[8] + 256 * data[9],
-    droneId: [...data.subarray(12, 16)].join(''),
+    droneId: data.subarray(12, 16).toString('hex'),
     clock: data.readUInt32LE(16),
   }
 }
@@ -122,9 +122,4 @@ export function decodeTelemetry(data: Buffer): Telemetry | null {
 /** A freshly powered drone reports x = y = 0 on the ground: that is no position on the mat. */
 export const hasFix = (t: Telemetry) => t.x !== 0 || t.y !== 0
 
-/** Mat cell under a position in cm; null when off the mat. */
-export function cellFromXY(x: number, y: number): number | null {
-  const col = Math.round(x / 40)
-  const row = Math.round(y / 40)
-  return col >= 0 && col < 12 && row >= 0 && row < 12 ? col + 12 * row : null
-}
+export { cellFromXY } from './show'

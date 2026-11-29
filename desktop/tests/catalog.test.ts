@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { countFor, filterCatalog, lengthOf, NO_FILTERS, options, toggle, type CatalogItem } from '@core/catalog'
 import catalog from '../src/renderer/src/data/catalog.json'
+import { setLang } from '@core/i18n'
 
 const item = (id: string, p: Partial<CatalogItem>): CatalogItem => ({
   id, title: id, note: '', area: 'quarter', drones: 4, seconds: 40, themes: ['Строи'], tags: ['Перемещения', 'Проверенные шаги'], ...p,
@@ -34,6 +35,19 @@ describe('filters of the wizard', () => {
     expect(ids(toggle(NO_FILTERS, 'lengths', 'long'))).toEqual(['c'])
     expect(ids({ ...NO_FILTERS, query: 'Кольцо' })).toEqual(['d'])
     expect(ids({ ...NO_FILTERS, query: 'свет 6' })).toEqual([])
+  })
+
+  it('finds translated titles and tags and updates counts in English', () => {
+    const shows = [item('ring', { title: 'Двойная звезда', tags: ['Круги circle'] })]
+    const filters = { ...NO_FILTERS, query: 'double star circles' }
+    expect(filterCatalog(shows, filters)).toEqual([])
+    setLang('en')
+    try {
+      expect(filterCatalog(shows, filters)).toEqual(shows)
+      expect(countFor(shows, filters, 'drones', 4)).toBe(1)
+    } finally {
+      setLang('ru')
+    }
   })
 
   it('counts what a chip would give with the other filters kept, and toggles it off again', () => {

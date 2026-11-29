@@ -1,10 +1,10 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef } from 'react'
+import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from '@codemirror/commands'
 import { HighlightStyle, bracketMatching, indentOnInput, syntaxHighlighting } from '@codemirror/language'
 import { autocompletion, completionKeymap, snippetCompletion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete'
 import { python } from '@codemirror/lang-python'
 import { setDiagnostics, type Diagnostic } from '@codemirror/lint'
-import { EditorState, StateEffect, StateField, type Range } from '@codemirror/state'
+import { Annotation, EditorState, StateEffect, StateField, Transaction, type Range } from '@codemirror/state'
 import reference from '../data/reference.json'
 import { Decoration, type DecorationSet, EditorView, type Tooltip, drawSelection, hoverTooltip, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers, showTooltip } from '@codemirror/view'
 import { tags } from '@lezer/highlight'
@@ -15,14 +15,14 @@ import { LED_COLORS, NOTE_SECONDS, PIANO, buzzArgsAt, colorText, hexToRgb, parse
 export interface CodeEditorHandle {
   /** Puts the cursor at the start of a line (1-based), scrolls to it and focuses the editor. */
   reveal: (line: number) => void
-  /** Types text at the cursor, on a line of its own. */
-  insert: (text: string) => void
   /** Swaps the whole text as one edit, so Ctrl+Z brings the old text back. */
   replace: (text: string) => void
 }
 
 interface Props {
   value: string
+  /** Offset of the visible section in the normalized full document. */
+  sectionStart?: number
   onChange: (text: string) => void
   /** Problems to underline: the error of the run, then the findings of the check. */
   marks: { line: number; level: 'error' | 'warning' | 'info'; message: string }[]
@@ -317,13 +317,20 @@ const theme = EditorView.theme({
   '.cm-content': { padding: '8px 0' },
 })
 
-export const CodeEditor = forwardRef<CodeEditorHandle, Props>(function CodeEditor({ value, onChange, marks, now, follow }, ref) {
+const externalUpdate = Annotation.define<boolean>()
+
+export const CodeEditor = forwardRef<CodeEditorHandle, Props>(function CodeEditor({ value, sectionStart, onChange, marks, now, follow }, ref) {
   const host = useRef<HTMLDivElement | null>(null)
   const view = useRef<EditorView | null>(null)
   const change = useRef(onChange)
-  change.current = onChange
+  const lineSeparator = useRef('\n')
+  const lastSectionStart = useRef(sectionStart)
+  useLayoutEffect(() => {
+    change.current = onChange
+    lineSeparator.current = value.includes('\r\n') ? '\r\n' : '\n'
+  }, [onChange, value])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const v = new EditorView({
       parent: host.current!,
       state: EditorState.create({
@@ -346,17 +353,54 @@ export const CodeEditor = forwardRef<CodeEditorHandle, Props>(function CodeEdito
           keymap.of([...completionKeymap, indentWithTab, ...defaultKeymap, ...historyKeymap]),
           theme,
           EditorView.contentAttributes.of({ 'aria-label': tr('Код шоу на Python'), spellcheck: 'false' }),
-          EditorView.updateListener.of((u) => u.docChanged && change.current(u.state.doc.toString())),
+          EditorView.updateListener.of((u) => {
+            if (u.docChanged && !u.transactions.every((t) => t.annotation(externalUpdate))) {
+              change.current(u.state.doc.sliceString(0, undefined, lineSeparator.current))
+            }
+          }),
         ],
       }),
     })
     view.current = v
     // Tests and the screenshot tool drive the editor through this handle.
     Object.assign(host.current!, { editorView: v })
-    return () => v.destroy()
-    // The editor is created once per project (the parent remounts it with a key); later text changes come from typing.
+    return () => { view.current = null; v.destroy() }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useLayoutEffect(() => {
+    const v = view.current
+    if (!v) return
+    const next = v.state.toText(value).toString()
+    const previous = v.state.doc.toString()
+    const previousStart = lastSectionStart.current
+    lastSectionStart.current = sectionStart
+    if (previous === next) return
+    const changingScope = (previousStart === undefined) !== (sectionStart === undefined)
+    const annotations = [externalUpdate.of(true), changingScope ? Transaction.addToHistory.of(false) : isolateHistory.of('full')]
+    // Map the existing undo events through the surrounding text when switching to or from the whole file.
+    if (previousStart !== undefined && sectionStart === undefined &&
+        next.slice(previousStart, previousStart + previous.length) === previous) {
+      v.dispatch({ changes: [
+        { from: 0, insert: next.slice(0, previousStart) },
+        { from: previous.length, insert: next.slice(previousStart + previous.length) },
+      ], annotations })
+      return
+    }
+    if (sectionStart !== undefined && previousStart === undefined &&
+        previous.slice(sectionStart, sectionStart + next.length) === next) {
+      v.dispatch({ changes: [
+        { from: 0, to: sectionStart },
+        { from: sectionStart + next.length, to: previous.length },
+      ], annotations })
+      return
+    }
+    // Keep the selection and history on the lines unaffected by an edit from the map.
+    let from = 0, to = previous.length, end = next.length
+    while (from < to && from < end && previous[from] === next[from]) from++
+    while (to > from && end > from && previous[to - 1] === next[end - 1]) { to--; end-- }
+    v.dispatch({ changes: { from, to, insert: next.slice(from, end) }, annotations })
+  }, [value, sectionStart])
 
   useEffect(() => {
     const v = view.current
@@ -369,7 +413,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, Props>(function CodeEdito
         return { from: line.from, to: line.to, severity: m.level, message: m.message }
       })
     v.dispatch(setDiagnostics(v.state, diagnostics))
-  }, [marks])
+  }, [marks, value])
 
   // The lines that run now; the editor follows the first of them when it is out of sight.
   const lastRun = useRef('')
@@ -401,17 +445,6 @@ export const CodeEditor = forwardRef<CodeEditorHandle, Props>(function CodeEdito
     replace(text) {
       const v = view.current
       if (v) v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: text } })
-    },
-    insert(text) {
-      const v = view.current
-      if (!v) return
-      const head = v.state.selection.main.head
-      const line = v.state.doc.lineAt(head)
-      const prefix = line.text.trim() === '' ? '' : '\n'
-      const at = line.text.trim() === '' ? line.from : line.to
-      const body = `${prefix}${text}\n`
-      v.dispatch({ changes: { from: at, to: line.text.trim() === '' ? line.to : at, insert: body }, selection: { anchor: at + body.length } })
-      v.focus()
     },
   }))
 

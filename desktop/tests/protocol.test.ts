@@ -30,7 +30,7 @@ describe('protocol frames', () => {
     expect(rest.length).toBe(0)
     expect(frames).toHaveLength(1)
     const t = decodeTelemetry(frames[0].data)!
-    expect(t).toMatchObject({ x: 120, y: -80, z: 100, batteryV: 7.5, running: 1, checksum: 777, droneId: '128132' + '26' + '85' })
+    expect(t).toMatchObject({ x: 120, y: -80, z: 100, batteryV: 7.5, running: 1, checksum: 777, droneId: '80841a55' })
     expect(hasFix(t)).toBe(true)
   })
 

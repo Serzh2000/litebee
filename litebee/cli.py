@@ -9,12 +9,12 @@ import sys
 import time
 
 from . import protocol as proto
-from .flight import MissionRejected, run_mission
+from .flight import ConnectionLost, MissionRejected, run_mission
 from .link import Link
 from .loader import ShowLoadError, load_show
 from .mission import (COLORS, DEFAULT_MAX_HEIGHT_CM, HARD_MAX_HEIGHT_CM, MAX_HOVER_S, MIN_TAKEOFF_CM, hop_mission,
                       resolve_max_height, rgb_mission)
-from .safety import MIN_VOLTS, SafetyError, check_land_flag, check_show
+from .safety import MIN_VOLTS, SafetyError, check_land_flag, check_show, validate_min_volts
 
 LAND_FLAG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "LAND_NOW")
 
@@ -135,6 +135,12 @@ def cmd_listen(args):
 
 def _run(args, mission, go, hold=None):
     log = lambda m: print(f"[{args.cmd}] {m}")  # noqa: E731
+    min_volts = getattr(args, "min_volts", MIN_VOLTS)
+    try:
+        validate_min_volts(min_volts)
+    except SafetyError as e:
+        log(str(e))
+        return 1
     link = _link(args, log)
     try:
         ip = args.drone[0]
@@ -142,9 +148,12 @@ def _run(args, mission, go, hold=None):
         link.wait_for(ip, 30)
         if go:
             check_land_flag(args.land_flag)
-        run_mission(link, ip, mission, go=go, min_volts=getattr(args, "min_volts", MIN_VOLTS),
-                    max_height_cm=getattr(args, "max_height", None), hold=hold, land_flag=args.land_flag, log=log)
-    except (SafetyError, MissionRejected, TimeoutError) as e:
+        result = run_mission(link, ip, mission, go=go, min_volts=min_volts,
+                             max_height_cm=getattr(args, "max_height", None), hold=hold, land_flag=args.land_flag, log=log)
+        if result.outcome == "timeout":
+            log("Исход: timeout. Дрон не подтвердил завершение миссии до истечения времени")
+            return 1
+    except (SafetyError, MissionRejected, ConnectionLost, TimeoutError) as e:
         print(f"[{args.cmd}] {e}")
         return 1
     finally:
@@ -159,9 +168,6 @@ def cmd_color(args):
 
 
 def cmd_hop(args):
-    if args.min_volts < MIN_VOLTS:
-        print(f"[hop] --min-volts нельзя ставить ниже {MIN_VOLTS}")
-        return 1
     try:
         mission = hop_mission(args.height, args.hover, max_height_cm=args.max_height)
     except SafetyError as e:
@@ -297,7 +303,8 @@ def cmd_wing_fly(args):
 
     moves = ([(0, args.forward)] if args.forward else []) + ([(args.right, 0)] if args.right else [])
     try:
-        wing.check_plan(moves)
+        validate_min_volts(args.min_volts)
+        wing.check_plan(moves, args.speed)
         link = remote.open_link(args.serial, allow_commands=args.go)
     except (SafetyError, remote.RemoteError) as e:
         print(f"[wing] {e}")

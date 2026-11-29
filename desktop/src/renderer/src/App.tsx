@@ -11,14 +11,13 @@ import type { CodeEditorHandle } from './components/CodeEditor'
 import { NewProjectWizard } from './components/NewProjectWizard'
 import { StartScreen } from './components/StartScreen'
 import { localizeSource } from './lib/localize'
-import { forget, remember } from './lib/recent'
 import { useLang } from './state/useLang'
 import { lazy, Suspense } from 'react'
 import { fitMap, MatChart } from './components/MatChart'
 
 const Mat3D = lazy(() => import('./components/Mat3D').then((m) => ({ default: m.Mat3D })))
 import { MAX_DRONES } from '@core/project'
-import { sectionAt, splitDrones } from '@core/sections'
+import { joinDrones, sectionAt, splitDrones } from '@core/sections'
 import { addDrone, addNote, freeStartCell, setStartCell, type Edit } from '@core/placement'
 import { assignRole, autoRoles, missionsReady, resolveRoles, rolesFrozen, startCell, type Upload } from '@core/roles'
 import { batteryLevel, fmtVolts, useLink } from './state/useLink'
@@ -34,7 +33,7 @@ import { Transport } from './components/Transport'
 import { TopBar } from './components/TopBar'
 import { tail } from './components/LivePanel'
 import { SHOWS } from './data/shows'
-import { baseName, openProjectFile, saveProjectFile } from './lib/files'
+import { baseName, confirmUnsaved, openProjectFile, saveProjectFile } from './lib/files'
 import { runner } from './python/runShow'
 import { honestyNotes, preflight } from './state/preflight'
 import { usePlayback } from './state/usePlayback'
@@ -97,7 +96,7 @@ export interface ProjectActions {
   onWizard: () => void
   /** the start window */
   onHome: () => void
-  onOpenPath: (path: string) => void
+  onOpenPath: (path: string) => Promise<void>
 }
 
 interface WorkspaceProps {
@@ -156,6 +155,29 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
   })
   const editor = useRef<CodeEditorHandle | null>(null)
   const [gotoLine, setGotoLine] = useState<number | null>(null)
+  const [recovering, setRecovering] = useState(false)
+  const [wholeCode, setWholeCode] = useState(false)
+  const lastErrorLine = useRef<number | null>(null)
+  const runState = project.run.state
+  const runtimeError = runState === 'error' ? tr(project.run.error ?? '') : ''
+  const errorLine = project.run.line ?? null
+  const fullSource = show.drones.length === 0 || runState === 'error' || (recovering && runState === 'running')
+  useEffect(() => {
+    if (fullSource) {
+      setTab('code')
+      setInspectorOpen(true)
+    }
+    if (runState === 'ok') {
+      setRecovering(false)
+      lastErrorLine.current = null
+    } else if (runState === 'error') {
+      setRecovering(true)
+      if (errorLine !== null && lastErrorLine.current !== errorLine) {
+        setGotoLine(errorLine)
+        lastErrorLine.current = errorLine
+      }
+    }
+  }, [fullSource, runState, errorLine])
   // The working area follows the show until the person picks one: a show written for a quarter opens on that quarter.
   const [area, setArea] = useState<Area>(() => detectArea(project.data))
   const areaChosen = useRef(false)
@@ -171,14 +193,14 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
   }
 
   const runCheck = useCallback(() => {
-    setReport({ findings: checkShow(show, { maxHeightCm: maxHeight, area }), limit: maxHeight })
-  }, [show, maxHeight, area])
+    if (runState === 'ok') setReport({ findings: checkShow(show, { maxHeightCm: maxHeight, area }), limit: maxHeight })
+  }, [show, maxHeight, area, runState])
 
   // Every new run of the source is checked again, so the list and the underlines follow what is typed.
   useEffect(() => {
     runCheck()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [show, area])
+  }, [show, area, runState])
 
   // The quarter the show is written for: the chosen area when it is a quarter, else the quarter its cells fit in.
   const fromArea = useMemo(() => {
@@ -268,26 +290,44 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
 
   const standOn = (number: number, cell: number) => {
     setSelected(number)
-    if (apply(setStartCell(project.source, number, cell))) setNotice(tr('Дрон {n} теперь стартует с клетки {c}.', { n: number, c: cell }))
+    if (project.run.state !== 'ok') {
+      setNotice(tr(project.run.state === 'error' ? 'Исправьте ошибку Python, чтобы задать стартовую клетку' : 'Дождитесь пересчёта шоу'))
+      return
+    }
+    if (apply(setStartCell(project.source, number, cell, show))) setNotice(tr('Дрон {n} теперь стартует с клетки {c}.', { n: number, c: cell }))
   }
 
   useEffect(() => {
     runner.warm()
   }, [])
 
+  const stopPlayback = playback.stop
+  const stopLocalFlight = useCallback(() => {
+    stopPlayback()
+    if (placing !== null) {
+      setPlacing(null)
+      setNotice('')
+    }
+  }, [placing, stopPlayback])
+
   const emergency = useCallback(() => {
-    playback.stop()
-    setPlacing(null)
+    stopLocalFlight()
     const report = (n: number) => setNotice(n > 0
       ? tr('Аварийная посадка: команда отправлена дронам: {n}.', { n })
       : tr('Аварийная посадка: дронов на связи нет, остановлена симуляция.'))
     if (link.available) void link.emergency().then(report)
     else report(0)
-  }, [playback, link])
+  }, [stopLocalFlight, link])
+
+  useEffect(() => {
+    // Electron handles network landing using the main process's current state.
+    const onEscape = (e: KeyboardEvent) => { if (e.key === 'Escape') stopLocalFlight() }
+    window.addEventListener('keydown', onEscape, true)
+    return () => window.removeEventListener('keydown', onEscape, true)
+  }, [stopLocalFlight])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') return emergency()
       if (!e.ctrlKey && !e.metaKey) return
       const k = e.key.toLowerCase()
       if (k === 's') actions.onSave(e.shiftKey)
@@ -297,11 +337,11 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [emergency, actions])
+  }, [actions])
 
   const groups = useMemo(() => (report ? groupFindings(report.findings, report.limit) : null), [report])
   const errors = groups?.filter((g) => g.level === 'error').length ?? 0
-  const check = !report ? null : report.limit !== maxHeight ? 'stale' : errors > 0 ? 'errors' : 'ok'
+  const check = !report ? null : report.limit !== maxHeight || runState !== 'ok' ? 'stale' : errors > 0 ? 'errors' : 'ok'
   // Which drone of the show each drone on the link is. The person chooses; nothing is uploaded to a drone without a role.
   // What the person picked wins; a drone they left alone gets its number from the cell it stands on.
   const [manual, setManual] = useState<Record<string, number | null>>({})
@@ -344,6 +384,13 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
   const loaded = !loadBlock && !loading && missionsReady(link.active.map((d) => d.ip), roles, uploads, onBoard, project.revision)
   const armed = Boolean(link.state?.armed)
   const flying = Boolean(link.state?.flying)
+  const armedIps = link.state?.armedIps ?? []
+  const assignedIps = assigned.map((d) => d.ip)
+  const missing = armedIps.find((ip) => !link.active.some((d) => d.ip === ip))
+  const startBlock = !armed ? null
+    : missing ? `Дрон ${missing}: нет свежей телеметрии, старт отменён`
+    : assignedIps.length !== armedIps.length || assignedIps.some((ip) => !armedIps.includes(ip))
+      ? 'Состав группы изменился. Снимите взвод и взведите дронов заново' : null
 
   const load = async () => {
     const context = uploadContext.current
@@ -373,14 +420,14 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
 
   const arm = async () => {
     if (!armed && (!loaded || flying)) return
-    await link.arm(!armed)
-    setNotice(armed ? tr('Взвод снят.') : tr('Дроны взведены. Старт спросит подтверждение.'))
+    const didArm = await link.arm(!armed, assignedIps)
+    setNotice(armed ? tr('Взвод снят.') : didArm ? tr('Дроны взведены. Старт спросит подтверждение.')
+      : tr('Взвод недоступен. Проверьте связь и загрузку миссии.'))
   }
 
   const go = async () => {
-    if (!loaded || !armed || flying) return
-    const ips = assigned.map((d) => d.ip)
-    const r = await link.go(ips, maxHeight)
+    if (!loaded || !armed || flying || startBlock) return
+    const r = await link.go(armedIps, maxHeight)
     if (r) setNotice(tr(r.message))
   }
 
@@ -403,17 +450,17 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
     [show],
   )
   const notes = honestyNotes(unproven)
-  const { steps, reason } = preflight({ check, errors, connected: link.connected, loadBlock, loading, loaded, armed, flying })
+  const { steps, reason } = preflight({ check, errors, connected: link.connected, loadBlock, loading, loaded, armed, flying, startBlock })
 
   // Underlines in the code: the error of the run first, then one per finding that points at a line.
   const marks = useMemo(() => {
     const out: { line: number; level: 'error' | 'warning' | 'info'; message: string }[] = []
-    if (project.run.state === 'error' && project.run.line) out.push({ line: project.run.line, level: 'error', message: tr(project.run.error ?? '') })
-    for (const f of report?.findings ?? []) {
+    if (errorLine !== null && runtimeError) out.push({ line: errorLine, level: 'error', message: runtimeError })
+    for (const f of check === 'stale' ? [] : report?.findings ?? []) {
       if (f.line && f.level !== 'info') out.push({ line: f.line, level: LEVEL[f.level], message: tr(f.message) })
     }
     return out
-  }, [project.run, report])
+  }, [check, errorLine, report, runtimeError])
 
   /** a drone picked on the scene opens its program in the right window */
   const pickOnMap = (n: number | null) => {
@@ -445,8 +492,14 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
     .map((d) => ({ d, level: batteryLevel(d.batteryV) }))
     .filter((x) => x.level !== 'ok')
     .sort((a, b) => (a.level === b.level ? a.d.batteryV - b.d.batteryV : a.level === 'low' ? -1 : 1))[0]
+  const timedOut = Object.entries(link.state?.outcomes ?? {}).filter(([, outcome]) => outcome === 'timeout')
+    .map(([ip]) => tr('Дрон {ip}: истекло время ожидания подтверждения завершения полёта', { ip }))
   const finding: { tone: 'warning' | 'negative' | 'info' | 'next'; text: string } =
-    check === 'errors'
+    runtimeError && (!inspectorOpen || tab !== 'code')
+      ? { tone: 'negative', text: runtimeError }
+      : timedOut.length ? { tone: 'negative', text: timedOut.join(' · ') }
+      : startBlock && !flying ? { tone: 'negative', text: tr(startBlock) }
+      : check === 'errors'
       ? { tone: 'negative', text: tr(reason) }
       : weak
         ? {
@@ -515,21 +568,40 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
     </div>
   )
 
+  const insertReference = (code: string, context: string) => {
+    const split = selected === null ? null : splitDrones(project.source)
+    const section = split?.sections.find((s) => s.number === selected)
+    const text = section?.text ?? project.source
+    if (section && context === 'drone') {
+      code = code.replace(/^([ \t]*)d(?=\.[A-Za-z_]\w*\()/gm, (_, indent: string) => indent + section.variable)
+    }
+    const eol = project.source.includes('\r\n') ? '\r\n' : '\n'
+    const trailing = /(?:\r?\n[ \t]*)+$/.exec(text)
+    const before = text.slice(0, trailing?.index ?? text.length)
+    const next = `${before}${before ? eol : ''}${code.replace(/\r?\n/g, eol)}${trailing?.[0] ?? eol}`
+    onSource(split && section ? joinDrones(split, section.number, next) : next)
+    if (selected === null) setWholeCode(true)
+    setGotoLine((section?.line ?? 1) + (before ? before.split('\n').length : 0))
+    setTab('code')
+    setInspectorOpen(true)
+  }
+
   const inspector = (
     <Inspector
       show={show}
       t={playback.t}
-      selected={selected}
+      selected={fullSource ? null : selected}
       hoverCell={hoverCell}
       start={selected === null ? null : startCell(show.drones.find((d) => d.number === selected)?.steps ?? [])}
       placing={placing !== null}
       onPlace={togglePlace}
-      notice={tr(notice || note)}
+      notice={runtimeError || tr(notice || note)}
       editor={
-        selected === null ? null : (
+        selected === null && !fullSource && !wholeCode ? null : (
           <DroneEditor
             project={project}
-            drone={selected}
+            drone={fullSource ? null : selected}
+            historyDrone={selected}
             marks={marks}
             editor={editor}
             onSource={onSource}
@@ -556,7 +628,7 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
         onStep={onStep}
         onEmergency={emergency}
         status={flying ? 'flying' : armed ? 'armed' : 'sim'}
-        finding={hint ? { tone: 'info', text: hint } : finding}
+        finding={hint && !runtimeError && timedOut.length === 0 && !startBlock ? { tone: 'info', text: hint } : finding}
         onSave={() => actions.onSave(false)}
         inspectorOpen={inspectorOpen}
         onInspector={() => setInspectorOpen((open) => !open)}
@@ -594,7 +666,7 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
               }
               code={inspector}
               checks={<Checks groups={groups} stale={check === 'stale'} onJump={jump} />}
-              reference={<Reference onInsert={(code) => editor.current?.insert(code)} />}
+              reference={<Reference onInsert={insertReference} />}
               fleet={
                 link.active.length === 0 && link.archive.length === 0 ? (
                   <p className="rp-none">{tr('Включите дроны: они найдут компьютер сами.')}</p>
@@ -622,6 +694,7 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
 }
 
 const EMPTY: ShowData = { name: '', drones: {} }
+type ProjectFile = Pick<Project, 'source' | 'data' | 'label' | 'path' | 'saved'>
 
 export default function App() {
   const firstShow = SHOWS.find((s) => s.id === START.show) ?? SHOWS.find((s) => s.id === 'my_dream') ?? SHOWS[0]
@@ -635,6 +708,13 @@ export default function App() {
     saved: true,
     run: { state: 'running' },
   })
+  const currentProject = useRef(project)
+  const updateProject = useCallback((update: (current: Project) => Project) => {
+    const next = update(currentProject.current)
+    if (next === currentProject.current) return
+    currentProject.current = next
+    setProject(next)
+  }, [])
   useLang() // the whole page redraws when the language changes
   // the start window greets a launch without an address that points at a show
   const [home, setHome] = useState(START.show === null)
@@ -642,15 +722,18 @@ export default function App() {
   const [wizardTab, setWizardTab] = useState<'example' | 'blank'>('example')
   const [opened, setOpened] = useState(0) // projects opened by the user; the start state only belongs to the first one
   const [note, setNote] = useState('')
+  const saving = useRef<Promise<boolean> | null>(null)
+  const leaving = useRef(false)
 
   // The source runs in Python a moment after the last keystroke; a run that is overtaken by a newer one is dropped.
   useEffect(() => {
-    const { revision, source, path } = project
+    const { key, revision, source, path } = project
     const timer = setTimeout(
       async () => {
         const result = await runner.run(source, path ? baseName(path) : 'show.py')
-        setProject((p) => {
-          if (p.revision !== revision) return p
+        if ('stale' in result) return
+        updateProject((p) => {
+          if (p.key !== key || p.revision !== revision) return p
           return 'ok' in result ? { ...p, data: result.ok, run: { state: 'ok' } } : { ...p, run: { state: 'error', error: result.error, line: result.line } }
         })
       },
@@ -660,55 +743,96 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project.revision])
 
-  const replace = (source: string, data: ShowData, label: string, path: string | null, saved: boolean, message: string) => {
-    setProject((p) => ({ key: p.key + 1, revision: p.revision + 1, source, data, label, path, saved, run: { state: 'running' } }))
-    setOpened((n) => n + 1)
-    setNote(message)
-  }
+  const save = useCallback((asNew: boolean) => {
+    const { key, revision, source, data } = currentProject.current
+    const write = async () => {
+      const current = currentProject.current
+      if (current.key !== key) return false
+      try {
+        const done = await saveProjectFile(source, asNew ? null : current.path, data.name || 'show')
+        if (!done) return false
+        updateProject((p) => p.key === key ? { ...p, path: done.path, saved: p.revision === revision } : p)
+        if (currentProject.current.key === key) setNote(tr('Сохранено: {name}', { name: baseName(done.path) }))
+        return true
+      } catch (e) {
+        if (currentProject.current.key === key) {
+          setNote(e instanceof Error ? tr('Не удалось сохранить: {why}', { why: e.message }) : tr('Не удалось сохранить файл.'))
+        }
+        return false
+      }
+    }
+    const result = saving.current ? saving.current.then(write) : write()
+    saving.current = result
+    void result.then(() => {
+      if (saving.current === result) saving.current = null
+    })
+    return result
+  }, [updateProject])
 
+  const mayLeave = useCallback(async () => {
+    const { key, revision, saved } = currentProject.current
+    if (saved) return true
+    const choice = await confirmUnsaved()
+    const sameRevision = () => currentProject.current.key === key && currentProject.current.revision === revision
+    if (choice === 'cancel' || !sameRevision()) return false
+    if (choice === 'discard') return true
+    return await save(false) && sameRevision() && currentProject.current.saved
+  }, [save])
+
+  useEffect(() => window.litebee?.onCloseRequest(async () => {
+    if (leaving.current) return false
+    leaving.current = true
+    try {
+      return await mayLeave()
+    } finally {
+      leaving.current = false
+    }
+  }), [mayLeave])
+
+  const replace = async (load: () => ProjectFile | null | Promise<ProjectFile | null>) => {
+    if (leaving.current) return
+    leaving.current = true
+    try {
+      const { key, revision } = currentProject.current
+      if (!(await mayLeave())) return
+      const next = await load()
+      if (!next || currentProject.current.key !== key || currentProject.current.revision !== revision) return
+      updateProject((p) => ({ ...next, key: p.key + 1, revision: p.revision + 1, run: { state: 'running' } }))
+      setOpened((n) => n + 1)
+      setNote('')
+      setHome(false)
+      setWizard(false)
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : tr('Не удалось открыть файл.'))
+    } finally {
+      leaving.current = false
+    }
+  }
+  const openedFile = (file: { text: string; path: string }): ProjectFile => ({
+    source: file.text, data: EMPTY, label: baseName(file.path), path: file.path, saved: true,
+  })
   const actions: ProjectActions = {
-    onNew: (name, drones) => {
-      replace(localizeSource(newSource(name, drones)), newProject(name, drones), `${projectFileName(name || 'новый', 'py')}`, null, false, '')
-      setHome(false)
-    },
-    onExample: (id) => {
+    onNew: (name, drones) => replace(() => {
+      const title = tr(name.trim() || 'Новый проект')
+      return { source: newSource(title, drones), data: newProject(title, drones), label: projectFileName(name || 'новый', 'py'), path: null, saved: false }
+    }),
+    onExample: (id) => replace(() => {
       const s = SHOWS.find((x) => x.id === id)
-      if (s) replace(localizeSource(s.source), s.data ?? EMPTY, s.file, null, true, '')
-      setHome(false)
-    },
-    onOpen: async () => {
-      try {
-        const file = await openProjectFile()
-        if (!file) return
-          replace(file.text, EMPTY, baseName(file.path), file.path, true, '')
-        if (window.litebee) remember(file.path, baseName(file.path))
-        setHome(false)
-      } catch (e) {
-        setNote(e instanceof Error ? e.message : tr('Не удалось открыть файл.'))
-      }
-    },
-    onOpenPath: async (path) => {
+      return s ? { source: localizeSource(s.source), data: s.data ?? EMPTY, label: s.file, path: null, saved: true } : null
+    }),
+    onOpen: () => replace(async () => {
+      await saving.current
+      const file = await openProjectFile()
+      return file ? openedFile(file) : null
+    }),
+    onOpenPath: (path) => replace(async () => {
+      await saving.current
       const file = await window.litebee?.readProject(path)
-      if (!file) {
-        forget(path)
-        setNote(tr('Файл не найден: {name}', { name: baseName(path) }))
-        return
-      }
-      replace(file.text, EMPTY, baseName(file.path), file.path, true, '')
-      remember(file.path, baseName(file.path))
-      setHome(false)
-    },
-    onSave: async (asNew) => {
-      try {
-        const done = await saveProjectFile(project.source, asNew ? null : project.path, project.data.name || 'show')
-        if (!done) return
-        setProject((p) => ({ ...p, path: done.path, saved: true }))
-        if (window.litebee) remember(done.path, baseName(done.path))
-        setNote(tr('Сохранено: {name}', { name: baseName(done.path) }))
-      } catch (e) {
-        setNote(e instanceof Error ? tr('Не удалось сохранить: {why}', { why: e.message }) : tr('Не удалось сохранить файл.'))
-      }
-    },
+      if (file) return openedFile(file)
+      setNote(tr('Файл не найден: {name}', { name: baseName(path) }))
+      return null
+    }),
+    onSave: save,
     onWizard: () => setWizard(true),
     onHome: () => setHome(true),
   }
@@ -719,7 +843,7 @@ export default function App() {
         key={project.key}
         project={project}
         actions={actions}
-        onSource={(text) => setProject((p) => p.source === text ? p : {
+        onSource={(text) => updateProject((p) => p.key !== project.key || p.source === text ? p : {
           ...p, source: text, revision: p.revision + 1, saved: false, run: { state: 'running' },
         })}
         note={note}
@@ -744,8 +868,8 @@ export default function App() {
         <NewProjectWizard
           initialTab={wizardTab}
           onCancel={() => setWizard(false)}
-          onBlank={(n, c) => (setWizard(false), actions.onNew(n, c))}
-          onExample={(id) => (setWizard(false), actions.onExample(id))}
+          onBlank={actions.onNew}
+          onExample={actions.onExample}
         />
       )}
     </>

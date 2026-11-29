@@ -6,7 +6,7 @@
  */
 import { DEFAULT_MAX_HEIGHT_CM, MAX_LEG_SPEED_CM_S, MAX_START_DISTANCE_CM, MIN_APPROACH_CM } from './checks'
 import { frame } from './protocol'
-import { CELL_CM, GRID_CELLS, GRID_W, cellFromXY, type Step } from './show'
+import { CELL_CM, GRID_CELLS, GRID_W, cellFromXY, circleDirection, circleDirectionProblem, type Step } from './show'
 
 export const CMD = { calibrate: 0, takeoff: 1, autoland: 2, moveXY: 3, moveZ: 5, moveXYZ: 10, circle: 12, circleAlt: 13, rgb: 50 } as const
 
@@ -27,9 +27,20 @@ export interface MissionStep {
 export type Mission = MissionStep[]
 
 /** Why a show drone cannot be compiled into a mission. */
-export class UploadUnsupported extends Error {}
+export class UploadUnsupported extends Error {
+  constructor(message: string, readonly line: number | null = null) {
+    super(message)
+  }
+}
 
 const ticks = (seconds: number) => Math.round(seconds * 10)
+
+function checkHeight(step: Step, height: number, limit: number): void {
+  if (height < 0) throw new UploadUnsupported(`${step.kind} (строка ${step.line}): высота ниже 0 см`, step.line)
+  if (!Number.isFinite(height) || height > limit) {
+    throw new UploadUnsupported(`${step.kind} (строка ${step.line}): высота должна быть числом от 0 до ${limit} см`, step.line)
+  }
+}
 
 /** 12 data bytes with little-endian i16/u16 values at the given offsets (no Buffer: this runs in the page too). */
 function data12(...fields: [offset: number, value: number][]): Uint8Array {
@@ -47,6 +58,7 @@ function dataI16(...fields: [offset: number, value: number][]): Uint8Array {
 }
 
 const u16 = (b: Uint8Array, at: number) => new DataView(b.buffer, b.byteOffset).getUint16(at, true)
+const i16 = (b: Uint8Array, at: number) => new DataView(b.buffer, b.byteOffset).getInt16(at, true)
 const zData = (z: number) => data12([0, Math.round(z)])
 const xyData = (cell: number) => data12([0, CELL_CM * Math.floor(cell / GRID_W)], [2, CELL_CM * (cell % GRID_W)])
 
@@ -56,6 +68,12 @@ const goTicks = (seconds: number) => Math.floor(10 * seconds)
 
 /** RGB step data; the wire order is g, r, b. */
 const rgbData = (r: number, g: number, b: number) => Uint8Array.from([5, 0, 2, 255, g, r, b, 0, 0, 0, 0, 0])
+
+function directionByte(step: Step): number {
+  const direction = circleDirection(step.args.rotate)
+  if (direction === null) throw new UploadUnsupported(circleDirectionProblem(step.line), step.line)
+  return direction === 'cw' ? 0 : 1
+}
 
 /** Compile a drone's program. Throws UploadUnsupported for steps whose wire layout is not verified (none at the moment). */
 export function compileDrone(steps: Step[]): Mission {
@@ -68,10 +86,12 @@ export function compileDrone(steps: Step[]): Mission {
       now += ticks(s.seconds)
       out.push({ cmd: CMD.calibrate, tEnd: now, data: new Uint8Array(12) })
     } else if (s.kind === 'takeoff') {
+      checkHeight(s, s.args.z, 0xffff)
       now += ticks(s.seconds)
       out.push({ cmd: CMD.takeoff, tEnd: now, data: zData(s.args.z) })
       height = s.args.z
     } else if (s.kind === 'set_z') {
+      checkHeight(s, s.args.z, 0xffff)
       now += ticks(s.seconds)
       out.push({ cmd: CMD.moveZ, tEnd: now, data: zData(s.args.z) })
       height = s.args.z
@@ -88,6 +108,7 @@ export function compileDrone(steps: Step[]): Mission {
       if (!(s.args.cell >= 0 && s.args.cell < GRID_CELLS)) {
         throw new UploadUnsupported(`Клетка ${s.args.cell} (строка ${s.line}) вне коврика 0-${GRID_CELLS - 1}`)
       }
+      checkHeight(s, s.args.z, 0x7fff)
       // moveXYZ as LiteBee Go packs it: row, col and the absolute height, all i16, the time is floor(10 * seconds)
       now += goTicks(s.seconds)
       const [row, col] = rowCol(s.args.cell)
@@ -109,7 +130,7 @@ export function compileDrone(steps: Step[]): Mission {
       const data = dataI16([0, Math.floor(0.5 * (r1 + r2))], [2, Math.floor(0.5 * (c1 + c2))])
       new DataView(data.buffer).setUint16(4, t, true)
       data[6] = count
-      data[8] = s.args.rotate === 'ccw' ? 1 : 0
+      data[8] = directionByte(s)
       now += t * count
       out.push({ cmd: CMD.circle, tEnd: now, data })
     } else if (s.kind === 'circle_z') {
@@ -125,9 +146,10 @@ export function compileDrone(steps: Step[]): Mission {
       const [r1, c1] = rowCol(cell1)
       const [r2, c2] = rowCol(cell2)
       height += dz
+      checkHeight(s, height, 0x7fff)
       const data = dataI16([0, Math.floor(0.5 * (r1 + r2))], [2, Math.floor(0.5 * (c1 + c2))], [6, Math.round(height)])
       new DataView(data.buffer).setUint16(4, t, true)
-      data[8] = s.args.rotate === 'ccw' ? 1 : 0
+      data[8] = directionByte(s)
       now += t
       out.push({ cmd: CMD.circleAlt, tEnd: now, data })
     } else if (s.kind === 'land') {
@@ -139,10 +161,10 @@ export function compileDrone(steps: Step[]): Mission {
           '(загружаются калибровка, взлёт, высота, посадка, цвет, движение по клеткам code и code_z и круги circle и circle_z)',
       )
     }
+    if (now > 0xffff) throw new UploadUnsupported(`Шоу длиннее 6553 секунд (строка ${s.line})`, s.line)
   }
   if (out.length === 0) throw new UploadUnsupported('У дрона нет шагов')
   if (out.length > MAX_STEPS) throw new UploadUnsupported(`У дрона ${out.length} шагов: в миссию помещается не больше ${MAX_STEPS}`)
-  if (out[out.length - 1].tEnd > 0xffff) throw new UploadUnsupported('Шоу длиннее 6553 секунд')
   return out
 }
 
@@ -157,9 +179,10 @@ export const missionChecksum = (m: Mission) => m.reduce((n, s) => n + s.cmd, 0) 
 export const clearMissionFrame = () => frame([1, 0, 3, 0, 1])
 
 const heightOf = (s: MissionStep) =>
-  s.cmd === CMD.takeoff || s.cmd === CMD.moveZ ? u16(s.data, 0) : s.cmd === CMD.moveXYZ ? u16(s.data, 4) : s.cmd === CMD.circleAlt ? u16(s.data, 6) : 0
+  s.cmd === CMD.takeoff || s.cmd === CMD.moveZ ? u16(s.data, 0) : s.cmd === CMD.moveXYZ ? i16(s.data, 4)
+    : s.cmd === CMD.circleAlt ? i16(s.data, 6) : s.cmd === CMD.autoland ? 0 : null
 
-export const missionMaxHeight = (m: Mission) => m.reduce((h, s) => Math.max(h, heightOf(s)), 0)
+export const missionMaxHeight = (m: Mission) => m.reduce((h, s) => Math.max(h, heightOf(s) ?? 0), 0)
 
 /** Longest moveZ that keeps the current height (a hover), seconds. */
 export function missionMaxHover(m: Mission): number {
@@ -169,8 +192,7 @@ export function missionMaxHover(m: Mission): number {
   for (const s of m) {
     const dur = (s.tEnd - prev) / 10
     if (s.cmd === CMD.moveZ && heightOf(s) === z) longest = Math.max(longest, dur)
-    if (s.cmd === CMD.takeoff || s.cmd === CMD.moveZ || s.cmd === CMD.moveXYZ || s.cmd === CMD.circleAlt) z = heightOf(s)
-    else if (s.cmd === CMD.autoland) z = 0
+    z = heightOf(s) ?? z
     prev = s.tEnd
   }
   return longest
@@ -183,10 +205,12 @@ export function firstMoveCell(m: Mission): number | null {
   return u16(s.data, 2) / CELL_CM + GRID_W * (u16(s.data, 0) / CELL_CM)
 }
 
+const NO_FIX_MESSAGE = 'У дрона нет позиции по коврику. Поставьте его на коврик и сделайте короткий взлёт на 50 см, затем повторите'
+
 /** Why a drone at (x, y) cm may not take a mission whose first cell move goes to `firstCell`; null when it may. */
 export function positionProblem(firstCell: number, x: number, y: number): string | null {
   if (!x && !y) {
-    return 'У дрона нет позиции по коврику. Поставьте его на коврик и сделайте короткий взлёт на 50 см, затем повторите'
+    return NO_FIX_MESSAGE
   }
   const tx = (firstCell % GRID_W) * CELL_CM
   const ty = Math.floor(firstCell / GRID_W) * CELL_CM
@@ -211,9 +235,15 @@ export function firstLegProblem(m: Mission, x: number, y: number): string | null
   if (i < 0 || (!x && !y)) return null
   const first = firstMoveCell(m)!
   const t = cellXY(first)
-  const d = Math.hypot(x - t.x, y - t.y)
+  const height = m.slice(0, i).reduce((z, step) => heightOf(step) ?? z, 0)
+  const dz = m[i].cmd === CMD.moveXYZ ? (heightOf(m[i]) ?? 0) - height : 0
+  const d = Math.hypot(x - t.x, y - t.y, dz)
   const seconds = (m[i].tEnd - (i > 0 ? m[i - 1].tEnd : 0)) / 10
-  if (seconds <= 0 || d / seconds <= MAX_LEG_SPEED_CM_S) return null
+  if (d === 0) return null
+  if (seconds <= 0) {
+    return `Первый перелёт к клетке ${first}: ${d.toFixed(0)} см без времени. Поставьте дрон на клетку ${first} и повторите`
+  }
+  if (d / seconds <= MAX_LEG_SPEED_CM_S) return null
   return (
     `Первый перелёт к клетке ${first}: ${d.toFixed(0)} см за ${seconds} с, это ${(d / seconds).toFixed(0)} см/с, быстрее ` +
     `${MAX_LEG_SPEED_CM_S} см/с. Поставьте дрон на клетку ${first} и повторите`
@@ -268,6 +298,13 @@ export function crowdedStarts(drones: StartPlace[]): string[] {
   return out
 }
 
+export function requiredPositionProblem(m: Mission, x: number, y: number): string | null {
+  if (x || y) return null
+  return m.some((s) => s.cmd === CMD.moveXY || s.cmd === CMD.moveXYZ || s.cmd === CMD.circle || s.cmd === CMD.circleAlt)
+    ? NO_FIX_MESSAGE
+    : null
+}
+
 export interface DroneState {
   batteryV: number
   x: number
@@ -285,15 +322,16 @@ export function uploadProblems(m: Mission, drone: DroneState, maxHeightCm = DEFA
   if (!flies) return out
   if (missionMaxHeight(m) > maxHeightCm) out.push(`Высота ${missionMaxHeight(m)} см больше лимита ${maxHeightCm} см`)
   if (missionMaxHover(m) > MAX_HOVER_S) out.push(`Зависание ${missionMaxHover(m)} с больше лимита ${MAX_HOVER_S} с`)
+  for (const s of m) {
+    if ((heightOf(s) ?? 0) < 0) out.push(`Шаг ${s.cmd === CMD.moveXYZ ? 'moveXYZ' : 'circleAlt'}: высота ниже 0 см`)
+  }
   if (drone.batteryV < MIN_VOLTS) out.push(`Батарея ${drone.batteryV.toFixed(1)} В ниже ${MIN_VOLTS.toFixed(1)} В, полёт отменён`)
   const first = firstMoveCell(m)
-  if (first !== null) {
-    const why = positionProblem(first, drone.x, drone.y)
+  const position = requiredPositionProblem(m, drone.x, drone.y)
+  if (position) out.push(position)
+  else if (first !== null) {
+    const why = positionProblem(first, drone.x, drone.y) ?? firstLegProblem(m, drone.x, drone.y)
     if (why) out.push(why)
-    else {
-      const fast = firstLegProblem(m, drone.x, drone.y)
-      if (fast) out.push(fast)
-    }
   }
   return out
 }

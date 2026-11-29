@@ -17,7 +17,7 @@ from litebee.loader import SHOW_TIMEOUT_S, ShowLoadError, ShowRun
 from litebee.mission import (DEFAULT_MAX_HEIGHT_CM, HARD_MAX_HEIGHT_CM, MIN_TAKEOFF_CM,
                              resolve_max_height)
 from litebee.safety import MIN_APPROACH_CM, SafetyError, check_show, position_problem
-from litebee.show import UploadUnsupported, drone_to_mission
+from litebee.show import UploadUnsupported, drone_to_mission, first_cell_move
 
 from . import theme
 from .drone_art import DroneArt
@@ -111,6 +111,7 @@ class MainWindow(QMainWindow):
         self.title = "Без названия"
         self.show_obj = None
         self.checked_text = None
+        self._upload_targets = {}
         self.has_errors = False
         self.last_report = ""
         self.problems = []              # [(level, message, line, t)]
@@ -242,7 +243,7 @@ class MainWindow(QMainWindow):
         bl.setContentsMargins(20, 8, 20, 10)
         bl.setSpacing(16)
         self.drones_panel = DronesPanel()
-        self.drones_panel.selection_changed.connect(self.refresh)
+        self.drones_panel.selection_changed.connect(self._on_drone_selection_changed)
         self.drones_panel.drone_clicked.connect(self.set_focus)
         bl.addWidget(self.drones_panel, 1)
         self.emergency_button = QPushButton("Аварийная посадка")
@@ -634,6 +635,16 @@ class MainWindow(QMainWindow):
     # ---- check -----------------------------------------------------------------
 
     def _on_text_changed(self):
+        self._upload_targets.clear()
+        self.controller.discard_upload()
+        self.refresh()
+
+    def _on_drone_selection_changed(self):
+        for ip, (number, _) in list(self._upload_targets.items()):
+            card = self.drones_panel.cards.get(ip)
+            if card is None or card.role_number() != number:
+                del self._upload_targets[ip]
+                self.controller.discard_upload(ip)
         self.refresh()
 
     @property
@@ -757,6 +768,15 @@ class MainWindow(QMainWindow):
             self.drones_panel.set_roles(sorted(show.drones))
             self.project_label.setText(show.name)
             self.set_focus(self.focus)          # stays only while that drone is still in the show
+        for ip, (number, previous) in list(self._upload_targets.items()):
+            drone = self.show_obj.drones.get(number) if not self.has_errors else None
+            try:
+                mission = drone_to_mission(drone) if drone is not None else None
+            except UploadUnsupported:
+                mission = None
+            if mission is None or mission.steps != previous.steps:
+                del self._upload_targets[ip]
+                self.controller.discard_upload(ip)
         self.checked_text = text
         self.checked_limit = self.max_height_cm
         self.report_view.setPlainText(self.last_report)
@@ -869,18 +889,18 @@ class MainWindow(QMainWindow):
 
     def _position_block_reason(self, ip, number):
         """Cell moves need a position fix and a drone standing near the first cell of the show."""
-        first = next((s.args["cell"] for s in self.show_obj.drones[number].steps if s.kind == "code"), None)
+        first = first_cell_move(self.show_obj.drones[number].steps)
         if first is None:
             return None
         v = self.controller.view(ip)
-        return position_problem(first, v.x or 0, v.y or 0)
+        return position_problem(first.args["cell"], v.x or 0, v.y or 0)
 
     def _start_block_reason(self):
         why = self._upload_block_reason()
         if why:
             return why
         ip, _ = self._target()
-        if ip not in self.controller.loaded:
+        if self.controller.verified_upload(ip) is None:
             return "Сначала нажмите «Загрузить»"
         if not self.controller.armed:
             return "Поставьте флажок «Взвести»"
@@ -1014,6 +1034,7 @@ class MainWindow(QMainWindow):
             return
         self.append_log(f"Дрон {ip}: загружаю миссию дрона шоу {number} ({len(mission.steps)} шагов, "
                         f"~{mission.total_seconds:.0f} с)")
+        self._upload_targets[ip] = (number, mission)
         self.controller.upload(ip, mission)
 
     def start(self):
@@ -1022,9 +1043,16 @@ class MainWindow(QMainWindow):
             self.append_log(why)
             return
         ip, number = self._target()
-        mission = self.controller.loaded[ip]
-        if not self.confirm_start([ip], mission):
+        upload = self.controller.verified_upload(ip)
+        if upload is None:
+            self.append_log("Сначала нажмите «Загрузить»")
+            return
+        if not self.confirm_start([ip], upload.mission):
             self.append_log("Старт отменён")
+            return
+        why = self._start_block_reason()
+        if why or self._target() != (ip, number) or self.controller.verified_upload(ip) is not upload:
+            self.append_log(why or "Миссия или назначение изменились, старт отменён")
             return
         self.controller.start(ip)
 

@@ -19,7 +19,7 @@ sys.path.insert(0, ROOT)
 
 from litebee.loader import load_show  # noqa: E402
 from litebee.safety import check_show  # noqa: E402
-from litebee.show import Show  # noqa: E402
+from litebee.show import CELL_CM, Show, circle_geometry  # noqa: E402
 
 OUT_PY = os.path.join(ROOT, "shows", "gallery")
 OUT_JSON = os.path.join(ROOT, "desktop", "shows", "gallery")
@@ -201,13 +201,38 @@ class Plan:
         return "\n".join(lines)
 
 
+def path_in_area(show, area):
+    """Check the footprint of the entire trajectory, including extrema between arc samples."""
+    lo = -CELL_CM / 2
+    hi = (GRID_W // 2 if area == "quarter" else GRID_W) * CELL_CM + lo
+    eps = 1e-7
+
+    def inside(x, y):
+        return lo - eps <= x <= hi + eps and lo - eps <= y <= hi + eps
+
+    for drone in show.drones.values():
+        previous = None
+        for _, _, p0, p1, kind, idx in drone.path():
+            if not inside(*p0[:2]) or not inside(*p1[:2]):
+                return False
+            if idx != previous and kind in ("circle", "circle_z"):
+                cx, cy, radius, sweep = circle_geometry(drone.steps[idx], *p0[:2])
+                start = math.atan2(p0[1] - cy, p0[0] - cx)
+                for angle in (0, math.pi / 2, math.pi, 3 * math.pi / 2):
+                    offset = ((angle - start) if sweep >= 0 else (start - angle)) % math.tau
+                    if offset <= abs(sweep) and not inside(cx + radius * math.cos(angle), cy + radius * math.sin(angle)):
+                        return False
+            previous = idx
+    return True
+
+
 def clean(plan):
-    """True when the plan builds and the checks of the app find nothing at all (besides the info lines)."""
+    """True when the trajectory fits its area and all show checks pass."""
     try:
         show = plan.build()
     except Exception:
         return False
-    return not [f for f in check_show(show, 60, max_height_cm=150) if f.level != "info"]
+    return path_in_area(show, plan.area) and all(f.level == "info" for f in check_show(show, 60, max_height_cm=150))
 
 
 def xy(c):
@@ -687,8 +712,8 @@ def try_circle(sid, rng, area, layout, count, seconds, second):
         spots = {"two": [(1, 1), (4, 4)], "four": [(1, 1), (4, 1), (4, 4), (1, 4)], "cross": [(1, 1), (4, 4), (4, 1), (1, 4)]}
     else:
         c1, c2 = cell(5, 5), cell(6, 6)
-        spots = {"two": [(1, 1), (10, 10)], "four": [(1, 1), (10, 1), (10, 10), (1, 10)], "cross": [(1, 1), (10, 10), (10, 1), (1, 10)],
-                 "six": [(1, 1), (10, 10), (10, 1), (1, 10), (5, 0), (6, 11)]}
+        spots = {"two": [(2, 2), (9, 9)], "four": [(2, 2), (9, 2), (9, 9), (2, 9)], "cross": [(2, 2), (9, 9), (9, 2), (2, 9)],
+                 "six": [(2, 2), (9, 9), (9, 2), (2, 9), (5, 1), (6, 10)]}
     if layout not in spots:
         return None
     pts = spots[layout]
@@ -729,12 +754,15 @@ def tags_of(show):
                 last = s.args["cell"]
     circles = bool(kinds & {"circle", "circle_z"})
     heights = [s.args["z"] for d in show.drones.values() for s in d.steps if s.kind in ("takeoff", "set_z", "code_z") and s.args["z"] > 35]
-    tags = ["Перемещения" if (moves or circles) else "Только свет"]
+    buzz = "buzz" in kinds
+    tags = ["Перемещения"] if moves or circles else ([] if buzz else ["Только свет"])
+    if buzz:
+        tags.append("Зуммер")
     if circles:
         tags.append("Круги circle")
     if heights and max(heights) - min(heights) >= 50:
         tags.append("Разная высота")
-    if not kinds & {"circle_z", "code_z"}:
+    if not kinds & {"circle_z", "code_z", "buzz"}:
         tags.append("Проверенные шаги")
     return tags
 
@@ -865,7 +893,7 @@ def generate():
     for area, layout, count, seconds, second in [
         ("quarter", "two", 2, 16, True), ("quarter", "two", 4, 24, False), ("quarter", "four", 2, 16, True), ("quarter", "four", 3, 22, True),
         ("quarter", "cross", 2, 16, True), ("quarter", "cross", 4, 24, False), ("quarter", "four", 4, 24, False),
-        ("full", "two", 2, 22, True), ("full", "four", 3, 26, True), ("full", "four", 2, 20, True), ("full", "cross", 2, 22, True),
+        ("full", "two", 2, 22, True), ("full", "four", 2, 20, True), ("full", "cross", 2, 22, True), ("full", "four", 3, 26, True),
         ("full", "six", 2, 22, True)]:
         accept(try_circle("tmp", rng, area, layout, count, seconds, second))
 
@@ -899,6 +927,8 @@ def main():
         bad = [f for f in check_show(show, 60, max_height_cm=150) if f.level != "info"]
         if bad:
             raise SystemExit(f"{plan.sid}: {bad[0]}")
+        if not path_in_area(show, plan.area):
+            raise SystemExit(f"{plan.sid}: траектория выходит за границы области")
         data = {"name": show.name, "drones": {str(n): [{"kind": s.kind, "seconds": s.seconds, "args": s.args, "line": s.line}
                                                        for s in d.steps] for n, d in sorted(show.drones.items())}}
         with open(os.path.join(OUT_JSON, f"{plan.sid}.json"), "w", encoding="utf-8") as f:
@@ -915,6 +945,7 @@ def main():
         "quarter_swap": "Обмен местами", "quarter_pair_cross": "Обмен местами", "quarter_pair_leapfrog": "Обмен местами",
         "quarter_six_swap": "Обмен местами", "quarter_pair_follow": "Змейка", "quarter_pair_orbit": "Кольцо", "quarter_five_cross": "Кольцо",
         "quarter_seven_hex": "Кольцо", "quarter_eight_carousel": "Кольцо", "my_dream": "Из LiteBee Go", "my_people_my_country_5": "Из LiteBee Go",
+        "quarter_buzzer_duet": "Звук", "quarter_buzzer_scale": "Звук",
     }
     classic_en = {
         "quarter_traffic": ("Светофор", "Traffic light", "3 дрона, только свет", "3 drones, light only"),

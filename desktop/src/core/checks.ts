@@ -3,7 +3,8 @@
  * uploaded, and the closest approaches. The wording is the same as in Python (tests compare it).
  */
 import { areaName, CELL_CM, type Area } from './area'
-import { closestApproaches, GRID_CELLS, stepAt, type Show, type Vec3 } from './show'
+import { compileDrone, UploadUnsupported } from './mission'
+import { circleExtrema, circleGeometry, closestApproaches, GRID_CELLS, stepAt, type Show, type Vec3 } from './show'
 
 export const MIN_APPROACH_CM = 60
 export const MAX_LEG_SPEED_CM_S = 100
@@ -67,7 +68,12 @@ export function checkShow(
 
   for (const d of show.drones) {
     const n = d.number
+    let hasStart = false
     for (const s of d.steps) {
+      if (s.kind === 'code' || s.kind === 'code_z') hasStart = true
+      else if ((s.kind === 'circle' || s.kind === 'circle_z') && !hasStart) {
+        out.push(finding('warn', `Дрон ${n}: круг без стартовой клетки: сначала поставьте d.code(клетка, ...)`, { drone: n, line: s.line }))
+      }
       for (const key of ['cell', 'cell1', 'cell2']) {
         const c = s.args[key]
         if (c !== undefined && !(c >= 0 && c < GRID_CELLS)) {
@@ -89,12 +95,14 @@ export function checkShow(
       )
     }
 
-    // Not in the Python checks: the working area is a choice made in the app (the mat folded in four).
     if (area) {
       const lo = [CELL_CM * area.col0 - CELL_CM / 2, CELL_CM * area.row0 - CELL_CM / 2]
       const hi = [CELL_CM * (area.col0 + area.cols) - CELL_CM / 2, CELL_CM * (area.row0 + area.rows) - CELL_CM / 2]
-      const outside = (p: Vec3) => p[0] < lo[0] - 0.5 || p[0] > hi[0] + 0.5 || p[1] < lo[1] - 0.5 || p[1] > hi[1] + 0.5
-      const seg = d.path.find((s) => outside(s.p0) || outside(s.p1))
+      const outside = ([x, y]: [number, number] | Vec3) => x < lo[0] - 0.5 || x > hi[0] + 0.5 || y < lo[1] - 0.5 || y > hi[1] + 0.5
+      const seg = d.path.find((s, i) => outside(s.p0) || outside(s.p1) || (
+        (s.kind === 'circle' || s.kind === 'circle_z') && d.path[i - 1]?.step !== s.step &&
+        circleExtrema(d.steps[s.step], s.p0[0], s.p0[1]).some(outside)
+      ))
       if (seg) {
         out.push(
           finding('error', `Дрон ${n}: полёт выходит за рабочую область (${areaName(area)}) на ${g(Number(seg.t0.toFixed(1)))} с`, {
@@ -106,19 +114,38 @@ export function checkShow(
       }
     }
 
+    let previous = -1
     for (const seg of d.path) {
-      if (seg.kind !== 'code' && seg.kind !== 'code_z') continue
-      const legCm = Math.hypot(seg.p1[0] - seg.p0[0], seg.p1[1] - seg.p0[1], seg.p1[2] - seg.p0[2])
-      const legS = seg.t1 - seg.t0
+      if (seg.step === previous) continue
+      previous = seg.step
+      const step = d.steps[seg.step]
+      let legCm: number, legS: number, target: string, z: number
+      if (step.kind === 'circle' || step.kind === 'circle_z') {
+        const { radius } = circleGeometry(step, seg.p0[0], seg.p0[1])
+        const dz = step.args.dz ?? 0
+        legCm = Math.hypot(radius * Math.PI, dz)
+        legS = step.seconds
+        target = 'полуоборот'
+        z = seg.p0[2] + dz
+      } else if (step.kind === 'code' || step.kind === 'code_z') {
+        legCm = Math.hypot(seg.p1[0] - seg.p0[0], seg.p1[1] - seg.p0[1], seg.p1[2] - seg.p0[2])
+        legS = seg.t1 - seg.t0
+        target = `переход на клетку ${step.args.cell}`
+        z = seg.p1[2]
+      } else continue
+      if ((step.kind === 'code_z' || step.kind === 'circle_z') && z < 0) {
+        out.push(finding('error', `Дрон ${n}: ${step.kind} (строка ${step.line}): высота ниже 0 см`, {
+          drone: n, t: seg.t0, line: step.line,
+        }))
+      }
       const speed = legS > 0 ? legCm / legS : legCm > 0 ? Infinity : 0
       if (speed > MAX_LEG_SPEED_CM_S) {
-        const step = d.steps[seg.step]
         const took = legS > 0 ? `за ${g(legS)} с` : 'мгновенно'
         const rate = legS > 0 ? `${fixed0(speed)} см/с` : 'без времени'
         out.push(
           finding(
             'warn',
-            `Дрон ${n}: переход на клетку ${step.args.cell} ${took} (${fixed0(legCm)} см, ${rate}) быстрее порога ` +
+            `Дрон ${n}: ${target} ${took} (${fixed0(legCm)} см, ${rate}) быстрее порога ` +
               `${fixed0(MAX_LEG_SPEED_CM_S)} см/с: дрон может перелететь клетку`,
             { drone: n, t: seg.t0, line: step.line },
           ),
@@ -139,6 +166,13 @@ export function checkShow(
         ),
       )
     } else {
+      try {
+        compileDrone(d.steps)
+      } catch (e) {
+        if (!(e instanceof UploadUnsupported)) throw e
+        out.push(finding('info', `Дрон ${n}: загрузка в дрон недоступна. ${e.message}`, { drone: n, line: e.line }))
+        continue
+      }
       const unproven = d.steps.find((s) => !FLOWN.has(s.kind))
       if (unproven) {
         out.push(
@@ -161,7 +195,7 @@ export function checkShow(
           ),
         )
       }
-      const first = d.steps.find((s) => s.kind === 'code')
+      const first = d.steps.find((s) => s.kind === 'code' || s.kind === 'code_z')
       if (first) {
         out.push(
           finding(

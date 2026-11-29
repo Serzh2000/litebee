@@ -32,6 +32,8 @@ class DroneConn:
     def __init__(self, ip: str, sock: socket.socket, port: int):
         self.ip, self.sock, self.port = ip, sock, port
         self.telemetry: Optional[Telemetry] = None
+        self.id_bytes: Optional[bytes] = None
+        self.telemetry_count = 0
         self.last_rx = 0.0
         self.lost = False
         self.connected_at = time.time()
@@ -43,14 +45,19 @@ class DroneConn:
         with self._send_lock:
             self.sock.sendall(data)
 
-    def snapshot(self) -> Optional[Telemetry]:
+    def snapshot(self, *, after: Optional[int] = None) -> Optional[Telemetry]:
         with self._lock:
+            if after is not None and self.telemetry_count <= after:
+                return None
             return self.telemetry
 
     def _set_telemetry(self, t: Telemetry):
         with self._lock:
+            if self.id_bytes is None:
+                self.id_bytes = getattr(t, "id_bytes", None)
             self.telemetry = t
             self.last_rx = time.time()
+            self.telemetry_count += 1
 
     def close(self):
         self.lost = True
@@ -83,6 +90,8 @@ class Link:
         self._server: Optional[socket.socket] = None
         self._threads = []
         self._lock = threading.Lock()
+        self._pending_landings: set[tuple[str, bytes]] = set()
+        self._landing_connections: set[DroneConn] = set()
 
     def log(self, msg):
         self._log(msg)
@@ -121,6 +130,7 @@ class Link:
             except OSError:
                 pass
         with self._lock:
+            self._pending_landings.clear()
             conns = list(self.drones.values())
         for c in conns:
             c.close()
@@ -234,7 +244,14 @@ class Link:
                     t = proto.decode_telemetry(f.data)
                     if t:
                         dc.frames_seen.setdefault("raw", f.data)
+                        first = dc.id_bytes is None
                         dc._set_telemetry(t)
+                        if first:
+                            key = (dc.ip, dc.id_bytes)
+                            with self._lock:
+                                pending = key in self._pending_landings
+                            if pending:
+                                self._spawn(self._deliver_landing, dc, key)
                         continue
                 dc.frames_seen.setdefault((f.group, f.id), f.data)
 
@@ -261,17 +278,55 @@ class Link:
     def emergency_land(self, ip: Optional[str] = None, repeats: int = 3) -> int:
         """Send all_autoLand to one drone (or all); idempotent, safe on the ground.
         Returns the number of drones the frame was written to."""
-        sent = 0
-        for dip, dc in self.connections().items():
-            if ip is not None and dip != ip:
-                continue
-            ok = False
-            for _ in range(repeats):
+        pending = {dip: dc for dip, dc in self.connections().items() if ip is None or dip == ip}
+        sent = set()
+        for round_index in range(repeats):
+            if not pending:
+                break
+            if round_index:
+                time.sleep(0.1)
+            for dip, dc in list(pending.items()):
                 try:
                     dc.send(ALL_AUTOLAND)
-                    ok = True
+                    sent.add(dip)
+                except OSError:
+                    del pending[dip]
+        return len(sent)
+
+    def land_participant(self, original: DroneConn) -> bool:
+        """Land the connection we started, or retry for that board on this link."""
+        key = (original.ip, original.id_bytes) if original.id_bytes is not None else None
+        with self._lock:
+            if self.stop_event.is_set():
+                return False
+            if key is not None:
+                self._pending_landings.add(key)
+            current = self.drones.get(original.ip)
+            if current is not original and (key is None or current is None or current.id_bytes != key[1]):
+                return False
+        return self._deliver_landing(current, key)
+
+    def _deliver_landing(self, conn: DroneConn, key) -> bool:
+        with self._lock:
+            if (self.stop_event.is_set() or self.drones.get(conn.ip) is not conn or conn.lost
+                    or conn in self._landing_connections or (key is not None and key not in self._pending_landings)):
+                return False
+            self._landing_connections.add(conn)
+        sent = False
+        try:
+            for repeat in range(3):
+                if repeat and self.stop_event.wait(0.1):
+                    break
+                if conn.lost:
+                    break
+                try:
+                    conn.send(ALL_AUTOLAND)
+                    sent = True
                 except OSError:
                     break
-                time.sleep(0.1)
-            sent += ok
+        finally:
+            with self._lock:
+                self._landing_connections.remove(conn)
+                if sent:
+                    self._pending_landings.discard(key)
         return sent

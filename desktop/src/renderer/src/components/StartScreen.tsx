@@ -1,9 +1,8 @@
 import { FilePlus2, FolderOpen } from 'lucide-react'
-import { useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useModalFocus } from '../state/useModalFocus'
 import { getLang, tr } from '@core/i18n'
 import { baseName } from '../lib/files'
-import { recents } from '../lib/recent'
 import { useLink } from '../state/useLink'
 import { LangSwitch } from './LangSwitch'
 import { ThemeSwitch } from './ThemeSwitch'
@@ -17,7 +16,7 @@ interface Props {
   /** the wizard of a new project, opened on its blank tab or on the examples */
   onWizard: (tab: 'example' | 'blank') => void
   onOpen: () => void
-  onOpenRecent: (path: string) => void
+  onOpenRecent: (path: string) => Promise<void>
   onExample: (id: string) => void
   /** back to the project that is open now */
   onContinue: () => void
@@ -32,7 +31,15 @@ export function StartScreen({ onWizard, onOpen, onOpenRecent, onContinue, projec
   const dialog = useRef<HTMLDivElement>(null)
   useModalFocus(dialog, !inactive)
   const link = useLink()
-  const recent = recents()
+  const [recent, setRecent] = useState<{ path: string; at: number }[]>([])
+  const [recentRevision, setRecentRevision] = useState(0)
+  useEffect(() => {
+    let active = true
+    void window.litebee?.recentProjects().then((items) => {
+      if (active) setRecent(items)
+    }).catch(() => undefined)
+    return () => { active = false }
+  }, [recentRevision])
   const day = (at: number) => new Date(at).toLocaleDateString(getLang() === 'ru' ? 'ru-RU' : 'en-GB', { day: 'numeric', month: 'long' })
   const alive = link.drones.filter((d) => !d.lost && d.silentMs < 3000).length
 
@@ -93,8 +100,10 @@ export function StartScreen({ onWizard, onOpen, onOpenRecent, onContinue, projec
               )}
               {recent.map((r) => (
                 <li key={r.path}>
-                  <button type="button" className="start-card start-small" onClick={() => onOpenRecent(r.path)} title={r.path}>
-                    <b>{r.name || baseName(r.path)}</b>
+                  <button type="button" className="start-card start-small" onClick={() => {
+                    void onOpenRecent(r.path).then(() => setRecentRevision((revision) => revision + 1))
+                  }} title={r.path}>
+                    <b>{baseName(r.path)}</b>
                     <small>{day(r.at)}</small>
                     <span className="start-go">{tr('Открыть')}</span>
                   </button>

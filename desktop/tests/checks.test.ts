@@ -35,6 +35,23 @@ describe.each(CASES)('the checks match the Python ones: %s', (_name, data, golde
 })
 
 describe('limits', () => {
+  it('uses the duration of a single half-turn for circle speed', () => {
+    const show = buildShow({
+      name: 'Circle',
+      drones: {
+        '1': [
+          { kind: 'takeoff', seconds: 1, args: { z: 70 }, line: 1 },
+          { kind: 'code', seconds: 1, args: { cell: 13 }, line: 2 },
+          { kind: 'circle', seconds: 2, args: { count: 4, cell1: 13, cell2: 15, rotate: 'cw' }, line: 3 },
+          { kind: 'circle', seconds: 1, args: { count: 2, cell1: 13, cell2: 15, rotate: 'cw' }, line: 4 },
+        ],
+      },
+    })
+    const warnings = checkShow(show).filter((f) => f.message.includes('быстрее порога'))
+    expect(warnings.map((f) => f.line)).toEqual([4])
+    expect(warnings[0].message).toContain('полуоборот')
+  })
+
   it('keeps the height limit between 20 and 200 cm', () => {
     expect(resolveMaxHeight()).toBe(150)
     expect(resolveMaxHeight(20)).toBe(20)

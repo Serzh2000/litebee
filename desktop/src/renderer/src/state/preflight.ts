@@ -23,6 +23,8 @@ export interface PreflightInput {
   armed: boolean
   /** a mission is running */
   flying: boolean
+  /** Why the armed group cannot start right now. */
+  startBlock?: string | null
 }
 
 /**
@@ -30,7 +32,7 @@ export interface PreflightInput {
  * next thing to do but blocked: outlined in the accent) or blocked (later: dim). The words say what the icons say.
  * Loading needs a drone on the link that has been given a role; arming and starting are not ported yet and stay blocked.
  */
-export function preflight({ check, errors, connected, loadBlock, loading, loaded, armed, flying }: PreflightInput): { steps: PreflightStep[]; reason: string; cta: boolean } {
+export function preflight({ check, errors, connected, loadBlock, loading, loaded, armed, flying, startBlock }: PreflightInput): { steps: PreflightStep[]; reason: string; cta: boolean } {
   const labels = ['Проверить', 'Загрузить', 'Взвести', 'Старт']
   const blocked = (label: string): PreflightStep => ({ label, state: 'blocked', word: 'позже' })
 
@@ -73,22 +75,22 @@ export function preflight({ check, errors, connected, loadBlock, loading, loaded
       : loadBlock
         ? { label: labels[1], state: 'next', word: 'недоступно', why: loadBlock }
         : { label: labels[1], state: 'current', word: 'можно' }
-  const arm: PreflightStep = !loaded
-    ? blocked(labels[2])
-    : armed
-      ? { label: labels[2], state: 'done', word: 'взведён', why: 'Нажмите, чтобы снять' }
-      : { label: labels[2], state: 'current', word: 'можно' }
-  const start: PreflightStep = !loaded || !armed ? blocked(labels[3]) : { label: labels[3], state: 'current', word: 'можно' }
+  const arm: PreflightStep = armed
+    ? { label: labels[2], state: 'done', word: 'взведён', why: 'Нажмите, чтобы снять' }
+    : loaded ? { label: labels[2], state: 'current', word: 'можно' } : blocked(labels[2])
+  const start: PreflightStep = startBlock
+    ? { label: labels[3], state: 'next', word: 'недоступно', why: startBlock }
+    : !loaded || !armed ? blocked(labels[3]) : { label: labels[3], state: 'current', word: 'можно' }
   return {
     steps: [{ label: labels[0], state: 'done', word: 'пройдена' }, load, arm, start],
-    reason: loading
+    reason: startBlock ?? (loading
       ? 'Загружаю миссию в дроны…'
       : !loaded
         ? loadBlock ??
           (connected ? 'Нажмите «Загрузить»: миссия уйдёт в выбранные дроны' : 'Дронов на связи нет: шоу можно писать, смотреть и проверять, но не летать')
         : !armed
           ? 'Миссия на борту. Нажмите «Взвести»: это разрешает старт'
-          : 'Взведено. Нажмите «Старт»: дроны полетят после вашего подтверждения. Снять взвод: ещё раз «Взвести»',
+          : 'Взведено. Нажмите «Старт»: дроны полетят после вашего подтверждения. Снять взвод: ещё раз «Взвести»'),
     cta: !loading && (loaded || (!loadBlock && connected)),
   }
 }

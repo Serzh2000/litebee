@@ -10,7 +10,7 @@ const MAX_HEIGHT = 680
  * only be pressed by a person at this computer: nothing in the page of the app can answer it. Closing it, Esc and
  * Cancel all mean "no"; Enter does not start anything, because the focus rests on Cancel.
  */
-export function askToLaunch(parent: BrowserWindow | undefined, info: LaunchInfo): Promise<boolean> {
+export function askToLaunch(parent: BrowserWindow | undefined, info: LaunchInfo, onEscape = () => {}): Promise<boolean> {
   const dark = nativeTheme.shouldUseDarkColors
   return new Promise((resolve) => {
     const win = new BrowserWindow({
@@ -41,6 +41,12 @@ export function askToLaunch(parent: BrowserWindow | undefined, info: LaunchInfo)
       e.preventDefault()
       if (url === 'litebee-confirm:yes') finish(true)
       else if (url === 'litebee-confirm:no') finish(false)
+    })
+    win.webContents.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown' || input.key !== 'Escape') return
+      event.preventDefault()
+      onEscape()
+      finish(false)
     })
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     win.on('closed', () => finish(false))

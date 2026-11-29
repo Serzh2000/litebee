@@ -130,7 +130,7 @@ def test_start_requires_whitelist_for_flight():
         drone.stop()
 
 
-def test_low_battery_refuses_and_sends_land():
+def test_low_battery_refuses_before_start():
     port = free_port()
     drone = FakeDrone(port, volts=6.8).start()
     link = Link(HOST, tcp_port=port, udp_remote_port=drone.udp_port, whitelist={HOST},
@@ -139,8 +139,7 @@ def test_low_battery_refuses_and_sends_land():
         link.wait_for(HOST, 5)
         with pytest.raises(SafetyError, match="Батарея"):
             run_mission(link, HOST, hop_mission(100, 3), go=True, timing=FAST, log=quiet)
-        assert drone.wait_for(lambda: drone.lands >= 1)
-        assert drone.starts == [] and drone.steps == {}      # nothing was even uploaded
+        assert drone.starts == [] and drone.steps == {} and drone.lands == 0
     finally:
         link.close()
         drone.stop()
@@ -160,7 +159,7 @@ def test_low_battery_does_not_block_led_only_mission():
         drone.stop()
 
 
-def test_mismatch_not_started_and_land_sent(rig):
+def test_mismatch_refuses_before_start(rig):
     link, drone, _ = rig
     m = hop_mission(100, 3)
     orig = drone._handle
@@ -174,7 +173,7 @@ def test_mismatch_not_started_and_land_sent(rig):
     with pytest.raises(MissionRejected) as e:
         run_mission(link, HOST, m, go=True, timing=FAST, log=quiet)
     assert (e.value.expected, e.value.got) == (8, 6)
-    assert drone.starts == [] and drone.wait_for(lambda: drone.lands >= 1)
+    assert drone.starts == [] and drone.lands == 0
 
 
 def test_abort_sends_emergency_land(rig):

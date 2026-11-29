@@ -1,3 +1,5 @@
+import { tr } from './i18n'
+
 /**
  * The catalog of example shows and the filters of the new-project wizard.
  *
@@ -46,7 +48,8 @@ function passes(item: CatalogItem, f: Filters, skip?: keyof Filters): boolean {
   if (skip !== 'lengths' && f.lengths.length && !f.lengths.includes(lengthOf(item.seconds))) return false
   if (skip !== 'features' && !f.features.every((t) => item.tags.includes(t))) return false
   if (skip !== 'query' && f.query.trim()) {
-    const hay = norm(`${item.title} ${item.note} ${item.themes.join(' ')} ${item.tags.join(' ')}`)
+    const fields = [item.title, item.note, ...item.themes, ...item.tags]
+    const hay = norm(fields.flatMap((field) => [field, tr(field)]).join(' '))
     if (!norm(f.query.trim()).split(/\s+/).every((w) => hay.includes(w))) return false
   }
   return true

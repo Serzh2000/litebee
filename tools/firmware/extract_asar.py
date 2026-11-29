@@ -1,5 +1,12 @@
-import sys,json,struct,os
-p,out=sys.argv[1],sys.argv[2]
+import sys,json,struct
+from pathlib import Path
+
+if __package__:
+    from .archive_paths import output_path
+else:
+    from archive_paths import output_path
+
+p,out=sys.argv[1],Path(sys.argv[2]).resolve()
 f=open(p,'rb')
 hdr=f.read(16)
 _,_,_,jlen=struct.unpack('<IIII',hdr)
@@ -13,11 +20,11 @@ n=0
 def walk(node,path):
     global n
     for k,v in node.get('files',{}).items():
-        q=os.path.join(path,k)
-        if 'files' in v: walk(v,q)
+        target=output_path(out,path / k)
+        if 'files' in v: walk(v,target)
         elif 'offset' in v:
             f.seek(base+int(v['offset'])); d=f.read(v['size'])
-            fn=os.path.join(out,q); os.makedirs(os.path.dirname(fn),exist_ok=True)
-            open(fn,'wb').write(d); n+=1
-walk(j,'')
+            target.parent.mkdir(parents=True,exist_ok=True)
+            target.write_bytes(d); n+=1
+walk(j,out)
 print('files',n)

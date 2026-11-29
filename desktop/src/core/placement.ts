@@ -4,8 +4,9 @@
  */
 import { MAX_DRONES, START_HEIGHT_CM, nearbyCell, startCells } from './project'
 import { joinDrones, splitDrones } from './sections'
-import { FULL, cellInArea, type Area } from './area'
+import { FULL, cellInArea, splitArgs, type Area } from './area'
 import type { Show } from './show'
+import { pythonLanguage } from '@codemirror/lang-python'
 
 export interface Edit {
   source: string
@@ -14,9 +15,27 @@ export interface Edit {
 }
 
 const COLORS = ['green', 'blue', 'yellow', 'red', 'cyan', 'purple', 'white']
-const DRONE_LINE = /^([A-Za-z_]\w*)\s*=\s*show\.drone\(\s*(\d+)\s*\)/
-const FIRST_MOVE = /^(\s*)([A-Za-z_]\w*)\.(code|code_z)\(\s*(\d+)\s*,\s*(?:(\d+(?:\.\d+)?)\s*[,)]|[^,)]*[,)])/
-const TAKEOFF = /^\s*[A-Za-z_]\w*\.takeoff\(/
+const CELL_MOVE = /^\s*[A-Za-z_]\w*\.(?:code|code_z|code_s|land_on)\s*\(/
+const FIRST_MOVE = /^(\s*[A-Za-z_]\w*\.(code|code_z)\s*\(\s*(?:cell\s*=\s*)?)([+-]?\d+)\s*,(.*)/
+const SECONDS_LITERAL = /^\s*(?:seconds\s*=\s*)?(\d+(?:\.\d*)?|\.\d+)\s*(?:\)|$)/
+const TAKEOFF = /^([ \t]*)([A-Za-z_]\w*)\.takeoff\s*\(/
+const RGB = /^([ \t]*)([A-Za-z_]\w*)\.rgb\s*\(/
+
+function statementEnd(source: string, tree: ReturnType<typeof pythonLanguage.parser.parse>, start: number): number | null {
+  let statement = tree.resolveInner(start, 1)
+  while (statement.parent && statement.name !== 'ExpressionStatement') statement = statement.parent
+  if (statement.name !== 'ExpressionStatement' || statement.from !== start) return null
+  let valid = true
+  statement.cursor().iterate((node) => { if (node.type.isError) valid = false })
+  const nextLine = source.indexOf('\n', statement.to)
+  const trailing = source.slice(statement.to, nextLine < 0 ? source.length : nextLine)
+  return valid && /^\s*(?:#.*)?$/.test(trailing.trimEnd()) ? source.slice(0, statement.to).split('\n').length : null
+}
+
+function ownsLine(show: Show, number: number, line: number): boolean {
+  const owners = show.drones.flatMap((d) => d.steps.filter((s) => s.line === line).map(() => d.number))
+  return owners.length === 1 && owners[0] === number
+}
 
 /**
  * The cell that is free to stand on: inside the shown area and at least two cells (80 cm) from every start and every
@@ -88,13 +107,19 @@ export function addNote(source: string, show: Show, number: number, time: number
   const eol = source.includes('\r\n') ? '\r\n' : '\n'
   const lines = source.split('\n')
   const anchor = placed[Math.max(after, 0)].line as number
+  if (!ownsLine(show, number, anchor)) {
+    return { source, error: `Строка ${anchor} выполняется несколько раз. Добавьте ноту в коде вручную` }
+  }
   const text = lines[anchor - 1] ?? ''
   const m = /^(\s*)([A-Za-z_]\w*)\./.exec(text)
-  const indent = m?.[1] ?? ''
-  const name = m?.[2] ?? 'd'
+  const ambiguous = { source, error: `Не удалось определить границы команды в строке ${anchor}. Добавьте ноту в коде вручную` }
+  if (!m) return ambiguous
+  const [, indent, name] = m
+  const start = lines.slice(0, anchor - 1).reduce((offset, line) => offset + line.length + 1, indent.length)
+  const endLine = statementEnd(source, pythonLanguage.parser.parse(source), start)
+  if (endLine === null) return ambiguous
   const row = `${indent}${name}.buzz('${note}', ${seconds})${eol === '\r\n' ? '\r' : ''}`
-  // after the anchor line, or before it when the note comes first
-  const at = after < 0 ? anchor - 1 : anchor
+  const at = after < 0 ? anchor - 1 : endLine
   lines.splice(at, 0, row)
   return { source: lines.join('\n'), line: at + 1 }
 }
@@ -110,38 +135,62 @@ const setCell = (line: string, cell: number): string => line.replace(CODE_CELL, 
  * Stands drone `number` on `cell`: the cell of its first short move is changed, or such a move is put right after the
  * take-off. A drone that is made by a loop (not by a plain `d = show.drone(N)` line) cannot be edited this way.
  */
-export function setStartCell(source: string, number: number, cell: number): Edit {
+export function setStartCell(source: string, number: number, cell: number, show?: Show): Edit {
   const split = splitDrones(source)
   const section = split?.sections.find((s) => s.number === number)
   if (!split || !section) return { source, error: 'Дрон создан не отдельным блоком d = show.drone(N): поменяйте клетку в коде руками' }
   const lines = section.text.split('\n')
-  const header = lines.findIndex((l) => DRONE_LINE.test(l))
-  const name = header >= 0 ? (DRONE_LINE.exec(lines[header])?.[1] ?? 'd') : 'd'
-  // the first move to a cell; it is the start when it is short (a second or less), as in every example of the app
-  const move = lines.findIndex((l) => FIRST_MOVE.test(l))
-  if (move >= 0) {
-    const m = FIRST_MOVE.exec(lines[move])!
-    if (m[5] !== undefined && Number(m[5]) <= 1) {
-      const was = Number(m[4])
-      lines[move] = lines[move].replace(/(\.(?:code|code_z)\(\s*)\d+/, `$1${cell}`)
+  const name = section.variable
+  const first = show?.drones.find((d) => d.number === number)?.steps.find((s) => s.kind === 'code' || s.kind === 'code_z')
+  if (show && first?.line != null && !ownsLine(show, number, first.line)) {
+    return { source, error: `Строка ${first.line} выполняется несколько раз. Измените клетку в коде вручную` }
+  }
+  const move = show ? (first?.line ?? 0) - section.line : lines.findIndex((l) => CELL_MOVE.test(l))
+  if (first || move >= 0) {
+    const m = FIRST_MOVE.exec(lines[move] ?? '')
+    if (!m || (first && (m[2] !== first.kind || Number(m[3]) !== first.args.cell))) {
+      return { source, error: 'Первая команда перемещения должна задавать клетку целым числом в d.code(...) или d.code_z(...). Измените клетку в коде' }
+    }
+    const [, prefix, kind, start, args] = m
+    const secondsArg = splitArgs(args)[kind === 'code' ? 0 : 1]
+    const seconds = secondsArg === undefined ? undefined : SECONDS_LITERAL.exec(secondsArg)?.[1]
+    if (seconds !== undefined && Number(seconds) <= 1) {
+      const was = Number(start)
+      lines[move] = prefix + cell + lines[move].slice(prefix.length + start.length)
       // the demo flight of a new project (out to the next cell and back to the start) goes with the start: otherwise
       // the drone would fly back to the cell it was dragged from, across the drones that stand there
       const out = lines[move + 1]
       const back = lines[move + 2]
-      if (out !== undefined && back !== undefined && cellOf(out) === nearbyCell(was) && cellOf(back) === was) {
+      if (kind === 'code' && out !== undefined && back !== undefined && cellOf(out) === nearbyCell(was) && cellOf(back) === was
+        && (!show || (ownsLine(show, number, section.line + move + 1) && ownsLine(show, number, section.line + move + 2)))) {
         lines[move + 1] = setCell(out, nearbyCell(cell))
         lines[move + 2] = setCell(back, cell)
       }
       return { source: joinDrones(split, number, lines.join('\n')) }
     }
   }
-  const takeoff = lines.findIndex((l) => TAKEOFF.test(l))
+  const takeoff = lines.findIndex((line) => TAKEOFF.test(line))
   if (takeoff < 0) return { source, error: 'У дрона нет взлёта: сначала добавьте d.takeoff(...)' }
-  // after the take-off and the colour lines that follow it
-  let at = takeoff + 1
-  while (at < lines.length && /^\s*[A-Za-z_]\w*\.rgb\(/.test(lines[at])) at++
-  const CR = String.fromCharCode(13)
-  const cr = lines[takeoff].endsWith(CR) ? CR : ''
-  lines.splice(at, 0, `${name}.code(${cell}, 1)${cr}`)
+  const indent = TAKEOFF.exec(lines[takeoff])![1]
+  const tree = pythonLanguage.parser.parse(section.text)
+  const end = (row: number) => {
+    const offset = lines.slice(0, row).reduce((sum, line) => sum + line.length + 1, indent.length)
+    return statementEnd(section.text, tree, offset)
+  }
+  const ambiguous = (row: number) => ({
+    source, error: `Не удалось определить границы команды в строке ${section.line + row}. Измените клетку в коде вручную`,
+  })
+  let at = end(takeoff)
+  if (at === null) return ambiguous(takeoff)
+  // Keep the initial colour commands next to the take-off.
+  while (at < lines.length) {
+    const rgb = RGB.exec(lines[at])
+    if (rgb?.[1] !== indent) break
+    const next = end(at)
+    if (next === null) return ambiguous(at)
+    at = next
+  }
+  const cr = section.text.includes('\r\n') ? '\r' : ''
+  lines.splice(at, 0, `${indent}${name}.code(${cell}, 1)${cr}`)
   return { source: joinDrones(split, number, lines.join('\n')) }
 }

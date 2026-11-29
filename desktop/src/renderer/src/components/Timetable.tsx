@@ -147,10 +147,16 @@ export function Timetable(p: Props) {
     e.preventDefault()
   }
 
-  // a numeral every 5 s, thinned to 10, 30 or 60 s when the strip is narrow
-  const every = [5, 10, 30, 60, 120].find((e) => (duration > 0 ? (e / duration) * width : 99) >= 34) ?? 120
-  const ticks: number[] = []
-  for (let s = 0; s <= duration + 0.001; s += 5) ticks.push(s)
+  const ticks = useMemo(() => {
+    if (duration <= 0 || !Number.isFinite(duration) || width <= 0) return [{ s: 0, label: true }]
+    const labelWidth = Math.max(34, String(Math.floor(duration)).length * 8 + 8)
+    const minStep = duration / (width / labelWidth)
+    const every = [5, 10, 30, 60, 120].find((s) => s >= minStep) ?? 120 * Math.ceil(minStep / 120)
+    if (!Number.isFinite(every)) return [{ s: 0, label: true }]
+    const divisions = [4, 3, 2].find((n) => every / n >= 5 && every % n === 0 && every / n / duration * width >= 8) ?? 1
+    const step = every / divisions
+    return Array.from({ length: Math.floor((duration + 0.001) / step) + 1 }, (_, i) => ({ s: i * step, label: i % divisions === 0 }))
+  }, [duration, width])
 
   const cursor = (
     <div className="tt-cursor-layer" aria-hidden="true">
@@ -177,9 +183,9 @@ export function Timetable(p: Props) {
           onPointerMove={(e) => dragging.current && onSeek(timeAt(e.clientX, e.currentTarget))}
           onPointerUp={() => (dragging.current = false)}
         >
-          {ticks.map((s) => (
-            <span key={s} className="tt-tick" data-num={s % every === 0} style={{ left: `${pct(s)}%` }}>
-              {s % every === 0 && <b className="num">{s}</b>}
+          {ticks.map(({ s, label }) => (
+            <span key={s} className="tt-tick" data-num={label} style={{ left: `${pct(s)}%` }}>
+              {label && <b className="num">{s}</b>}
             </span>
           ))}
         </div>

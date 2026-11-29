@@ -1,6 +1,6 @@
 import { tr } from '@core/i18n'
 import { decimal } from '../lib/color'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 /** Battery thresholds of the original app (litebee/safety.py): no flight below MIN, amber below WARN. */
 export const MIN_VOLTS = 7.0
@@ -10,6 +10,7 @@ const FULL_V = 8.4
 
 /** A drone that has said nothing for this long is shown as having lost the link. */
 export const SILENT_MS = 3000
+const ADAPTER_REFRESH_MS = 5000
 
 export type BatteryLevel = 'ok' | 'warn' | 'low'
 export const batteryLevel = (v: number): BatteryLevel => (v < MIN_VOLTS ? 'low' : v < WARN_VOLTS ? 'warn' : 'ok')
@@ -23,7 +24,9 @@ const FAKE: LinkState = {
   error: null,
   loaded: [],
   armed: false,
+  armedIps: [],
   flying: false,
+  outcomes: {},
   allowed: true,
   drones: [
     { ip: '192.168.13.104', droneId: '1', batteryV: 7.9, x: 40, y: 40, z: 0, cell: 13, fix: true, running: false, lost: false, silentMs: 80 },
@@ -38,12 +41,22 @@ export function useLink() {
   const bridge = window.litebee?.link
   const [state, setState] = useState<LinkState | null>(WANT_FAKE ? FAKE : null)
   const [adapters, setAdapters] = useState<{ name: string; ip: string }[]>([])
+  const adapterRequest = useRef(0)
+  const refreshAdapters = useCallback(async () => {
+    if (!bridge || WANT_FAKE) return
+    const request = ++adapterRequest.current
+    try {
+      const next = await bridge.adapters()
+      if (request === adapterRequest.current) setAdapters(next)
+    } catch {
+      // Keep the last adapter list if enumeration failed.
+    }
+  }, [bridge])
 
   useEffect(() => {
     if (!bridge || WANT_FAKE) return
     let alive = true
     const poll = () => bridge.state().then((s) => alive && setState(s)).catch(() => undefined)
-    void bridge.adapters().then((a) => alive && setAdapters(a))
     poll()
     const id = setInterval(poll, 500)
     return () => {
@@ -52,6 +65,16 @@ export function useLink() {
     }
   }, [bridge])
 
+  useEffect(() => {
+    if (!bridge || WANT_FAKE) return
+    void refreshAdapters()
+    const id = setInterval(refreshAdapters, ADAPTER_REFRESH_MS)
+    return () => {
+      adapterRequest.current++
+      clearInterval(id)
+    }
+  }, [bridge, refreshAdapters])
+
   const allow = useCallback(
     (on: boolean) => (WANT_FAKE ? setState((s) => (s ? { ...s, allowed: on } : s)) : bridge?.allow(on).then(setState)),
     [bridge],
@@ -59,7 +82,12 @@ export function useLink() {
   const start = useCallback((ip: string) => bridge?.start(ip).then(setState), [bridge])
   const stop = useCallback(() => bridge?.stop().then(setState), [bridge])
   const refresh = useCallback(() => bridge?.state().then(setState), [bridge])
-  const arm = useCallback((on: boolean) => bridge?.arm(on).then(refresh), [bridge, refresh])
+  const arm = useCallback(async (on: boolean, ips: string[] = []) => {
+    if (!bridge) return false
+    const armed = await bridge.arm(on, ips)
+    await refresh()
+    return armed
+  }, [bridge, refresh])
   const go = useCallback(
     (ips: string[], maxHeightCm: number) => bridge?.go({ ips, maxHeightCm }).then((r) => (refresh(), r)),
     [bridge, refresh],
@@ -72,6 +100,7 @@ export function useLink() {
     available: Boolean(bridge) || WANT_FAKE,
     state,
     adapters,
+    refreshAdapters,
     drones,
     /** the drones that are talking to us now, and the ones that fell silent or lost the link (the archive) */
     active: drones.filter(isAlive),

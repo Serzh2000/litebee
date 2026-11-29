@@ -13,9 +13,9 @@ from PySide6.QtCore import QObject, Signal
 from litebee import protocol as proto
 from litebee.flight import (Aborted, ConnectionLost, MissionRejected, Timing, start_mission,
                             upload_mission, watch_mission)
-from litebee.link import Link
+from litebee.link import DroneConn, Link
 from litebee.mission import DEFAULT_MAX_HEIGHT_CM, Mission, resolve_max_height
-from litebee.safety import SafetyError, check_position, preflight
+from litebee.safety import MIN_VOLTS, SafetyError, check_position, preflight
 
 # card states (docs/UI_DESIGN.md)
 NO_LINK, READY, LOADED, ARMED, FLYING, LANDING, ERROR = (
@@ -35,6 +35,13 @@ class DroneView:
     cell: Optional[int] = None        # mat cell under the drone (None without a fix or off the mat)
 
 
+@dataclass(frozen=True)
+class VerifiedUpload:
+    mission: Mission
+    conn: DroneConn
+    min_volts: float
+
+
 class FlightController(QObject):
     log = Signal(str)
     changed = Signal()              # states / telemetry / link changed
@@ -50,7 +57,11 @@ class FlightController(QObject):
         self.busy = False
         self.flying = False
         self.abort = threading.Event()
-        self.loaded: Dict[str, Mission] = {}      # ip -> mission verified on the drone
+        self.loaded: Dict[str, VerifiedUpload] = {}
+        self._upload_lock = threading.Lock()
+        self._uploads = {}
+        self._flight_thread: Optional[threading.Thread] = None
+        self._emergency_threads = []
         self.errors: Dict[str, str] = {}
         self.landing_until: Dict[str, float] = {}
         self._known = {}
@@ -73,9 +84,16 @@ class FlightController(QObject):
 
     def disconnect_link(self):
         if self.link:
+            self.abort.set()
+            workers = [self._flight_thread, *self._emergency_threads]
+            deadline = time.monotonic() + 1.0
+            for worker in workers:
+                if worker is not None:
+                    worker.join(timeout=max(0, deadline - time.monotonic()))
+            self._emergency_threads.clear()
             link, self.link = self.link, None
             link.close()
-        self.loaded.clear()
+        self.discard_upload()
         self._known.clear()
         self._set_armed(False)
         self.changed.emit()
@@ -98,35 +116,35 @@ class FlightController(QObject):
             state = FLYING
         elif self.flying:
             state = FLYING
-        elif ip in self.loaded:
+        elif (upload := self.loaded.get(ip)) is not None and upload.conn is conn:
             state = ARMED if self.armed else LOADED
         else:
             state = READY
         return DroneView(ip, state, t.battery_v if t else None, t.z if t else None, bool(t and t.running),
                          t.x if t else None, t.y if t else None, bool(t and t.has_fix), t.cell if t else None)
 
-    def _register(self):
-        """Remember the live connection objects, so a later loss (or silent replacement) is noticed."""
+    def _sync_connections(self):
         if not self.link:
-            return
-        for ip, c in self.link.connections().items():
-            if not c.lost and self._known.get(ip) is not c:
-                self._known[ip] = c
-                self.log.emit(f"Дрон {ip} в сети")
-
-    def poll(self):
-        """Called by a timer: detect lost links (reset arming), register new ones."""
-        if not self.link:
-            return
-        lost = [ip for ip, c in self._known.items() if c.lost]
+            return False
+        connections = self.link.connections()
+        lost = [ip for ip, c in self._known.items() if c.lost or connections.get(ip) is not c]
         for ip in lost:
             del self._known[ip]
             self.log.emit(f"Дрон {ip} потерял связь. Он садится, проверьте питание")
-            self.loaded.pop(ip, None)
+            self.discard_upload(ip)
         if lost and self.armed:
             self._set_armed(False)
-        self._register()
-        self.changed.emit()
+        for ip, conn in connections.items():
+            if not conn.lost and ip not in self._known:
+                self._known[ip] = conn
+                self.log.emit(f"Дрон {ip} в сети")
+        return bool(lost)
+
+    def poll(self):
+        """Called by a timer: detect lost links (reset arming), register new ones."""
+        if self.link:
+            self._sync_connections()
+            self.changed.emit()
 
     # ---- arming ------------------------------------------------------------
 
@@ -137,7 +155,9 @@ class FlightController(QObject):
 
     def set_armed(self, value: bool):
         if value:
-            self._register()        # so that losing a drone from now on disarms
+            verified = all(self.verified_upload(ip) is not None for ip in list(self.loaded))
+            synchronized = not self._sync_connections()
+            value = verified and synchronized
         self._set_armed(bool(value) and self.connected)
 
     def _set_busy(self, value):
@@ -151,24 +171,54 @@ class FlightController(QObject):
 
     # ---- upload ------------------------------------------------------------
 
+    def discard_upload(self, ip=None):
+        """Invalidate completed and in-flight uploads when their project, role or connection changes."""
+        with self._upload_lock:
+            if ip is None:
+                changed = bool(self.loaded or self._uploads)
+                self.loaded.clear()
+                self._uploads.clear()
+            else:
+                loaded = self.loaded.pop(ip, None)
+                pending = self._uploads.pop(ip, None)
+                changed = loaded is not None or pending is not None
+        if changed:
+            self._set_armed(False)
+
+    def verified_upload(self, ip: str) -> Optional[VerifiedUpload]:
+        upload = self.loaded.get(ip)
+        if upload is not None and (not self.link or upload.conn.lost or self.link.get(ip) is not upload.conn):
+            self.discard_upload(ip)
+            return None
+        return upload
+
     def upload(self, ip: str, mission: Mission, min_volts=None):
         """Verify battery, upload and check the checksum in a worker thread."""
         if self.busy:
             return
+        self.discard_upload(ip)
+        token = object()
+        with self._upload_lock:
+            self._uploads[ip] = token
         self._set_busy(True)
         self.errors.pop(ip, None)
-        threading.Thread(target=self._upload_worker, args=(ip, mission), daemon=True).start()
+        threshold = MIN_VOLTS if min_volts is None else min_volts
+        threading.Thread(target=self._upload_worker, args=(self.link, ip, mission, token, threshold),
+                         daemon=True).start()
 
-    def _upload_worker(self, ip, mission):
+    def _upload_worker(self, link, ip, mission, token, min_volts):
         try:
-            conn = self.link.get(ip) if self.link else None
+            conn = link.get(ip) if link else None
             if conn is None or conn.lost:
                 raise ConnectionLost(f"Дрон {ip} не подключён")
             t = conn.snapshot()
-            preflight(mission, ip=ip, whitelist=self.link.whitelist, volts=t.battery_v if t else None,
-                      max_height_cm=self.max_height_cm, telemetry=t)
+            preflight(mission, ip=ip, whitelist=link.whitelist, volts=t.battery_v if t else None,
+                      min_volts=min_volts, max_height_cm=self.max_height_cm, telemetry=t)
             upload_mission(conn, mission, self.timing, lambda m: self.log.emit(m))
-            self.loaded[ip] = mission
+            with self._upload_lock:
+                if self._uploads.get(ip) is not token or self.link is not link or link.get(ip) is not conn or conn.lost:
+                    return
+                self.loaded[ip] = VerifiedUpload(mission, conn, min_volts)
             self.log.emit(f"Дрон {ip}: миссия загружена, контрольная сумма {mission.checksum} совпала")
         except MissionRejected as e:
             self.errors[ip] = str(e)
@@ -181,6 +231,9 @@ class FlightController(QObject):
             self.errors[ip] = str(e)
             self.log.emit(f"Дрон {ip} потерял связь во время загрузки. Проверьте питание и повторите")
         finally:
+            with self._upload_lock:
+                if self._uploads.get(ip) is token:
+                    del self._uploads[ip]
             self._set_busy(False)
             self.changed.emit()
 
@@ -190,16 +243,16 @@ class FlightController(QObject):
         """Start the loaded mission. Refused unless armed. Runs and watches in a worker thread."""
         if self.busy or self.flying:
             return
+        upload = self.verified_upload(ip)
         if not self.armed:
             self.log.emit("Дрон не взведён, старт отменён")
             return
-        mission = self.loaded.get(ip)
-        if mission is None:
+        if upload is None:
             self.log.emit("Миссия не загружена, старт отменён")
             return
-        conn = self.link.get(ip) if self.link else None
+        mission = upload.mission
         try:                        # cell moves: the drone must still have a fix near the first cell
-            check_position(mission, conn.snapshot() if conn else None)
+            check_position(mission, upload.conn.snapshot())
         except SafetyError as e:
             self.log.emit(f"Дрон {ip}: {e}")
             return
@@ -210,52 +263,48 @@ class FlightController(QObject):
         self.abort.clear()
         self._set_busy(True)
         self.flying = True
-        threading.Thread(target=self._flight_worker, args=(ip, mission), daemon=True).start()
+        self._flight_thread = threading.Thread(target=self._flight_worker, args=(self.link, upload), daemon=True)
+        self._flight_thread.start()
         self.changed.emit()
 
-    def _flight_worker(self, ip, mission):
-        conn = self.link.get(ip) if self.link else None
+    def _flight_worker(self, link, upload: VerifiedUpload):
+        mission, conn = upload.mission, upload.conn
+        ip = conn.ip
         started = False
         try:
-            if conn is None:
-                raise ConnectionLost(f"Дрон {ip} не подключён")
-            start_mission(self.link, conn, mission, arm=self.armed, log=lambda m: self.log.emit(m))
+            tick = start_mission(link, conn, mission, arm=self.armed, min_volts=upload.min_volts, abort=self.abort)
             started = True
+            self.log.emit(f"Старт отправлен (t={tick})")
             if mission.can_fly:
-                watch_mission(conn, mission, abort=self.abort, timing=self.timing, log=lambda m: self.log.emit(m))
+                outcome = watch_mission(conn, mission, abort=self.abort, timing=self.timing,
+                                        log=lambda m: self.log.emit(m))
+                if outcome == "timeout":
+                    message = "Истекло время ожидания подтверждения завершения полёта"
+                    self.errors[ip] = message
+                    self.log.emit(f"Дрон {ip}: {message}. Отправляется страховочная посадка")
             else:
                 watch_mission(conn, mission, abort=self.abort, timing=self.timing, time_limit=8,
                               log=lambda m: self.log.emit(m))
                 conn.send(proto.stop_frame())
         except Aborted:
-            self.log.emit(f"Дрон {ip}: посадка по команде оператора")
-            self._land(ip)
+            self.log.emit(f"Дрон {ip}: {'посадка по команде оператора' if started else 'старт отменён'}")
         except ConnectionLost:
             self.errors[ip] = "потеря связи"
-            self.log.emit(f"Дрон {ip} потерял связь. Он садится, проверьте питание")
-            self._land(ip)
-        except SafetyError as e:
+            self.log.emit(f"Дрон {ip} потерял связь. Проверьте питание")
+        except (SafetyError, MissionRejected) as e:
             self.errors[ip] = str(e)
             self.log.emit(f"Дрон {ip}: {e}")
-            self._land(ip)
-        except Exception as e:  # any other failure: land first, then report
+        except Exception as e:
             self.errors[ip] = repr(e)
-            self.log.emit(f"Дрон {ip}: ошибка {e!r}. Отправляю посадку")
-            self._land(ip)
+            self.log.emit(f"Дрон {ip}: ошибка {e!r}")
         finally:
             if started:
-                self._land(ip, quiet=True)          # idempotent safety net after every started mission
-            self.loaded.pop(ip, None)               # re-upload before the next flight
+                self.landing_until[ip] = time.time() + 3
+                link.land_participant(conn)
+            self.discard_upload(ip)
             self.flying = False
             self._set_armed(False)                  # arming never survives a flight
             self._set_busy(False)
-            self.changed.emit()
-
-    def _land(self, ip, quiet=False):
-        if self.link:
-            self.landing_until[ip] = time.time() + 3
-            self.link.emergency_land(ip)
-        if not quiet:
             self.changed.emit()
 
     # ---- emergency ---------------------------------------------------------
@@ -267,8 +316,10 @@ class FlightController(QObject):
             ips = list(self.link.connections())
             for ip in ips:
                 self.landing_until[ip] = time.time() + 3
-            link = self.link
-            threading.Thread(target=link.emergency_land, daemon=True).start()   # 3 frames per drone, no UI freeze
+            self._emergency_threads = [worker for worker in self._emergency_threads if worker.is_alive()]
+            worker = threading.Thread(target=self.link.emergency_land, daemon=True)
+            self._emergency_threads.append(worker)
+            worker.start()
             self.log.emit(f"Аварийная посадка: кадр посадки отправляется дронам: {len(ips)}")
         else:
             self.log.emit("Аварийная посадка: дронов нет, симуляция остановлена")
@@ -276,5 +327,4 @@ class FlightController(QObject):
         self.changed.emit()
 
     def shutdown(self):
-        self.abort.set()
         self.disconnect_link()

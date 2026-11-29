@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react'
 import type { MouseEvent } from 'react'
 import { cellXY, colorAt, positionAt, segmentIndexAt, stepAt, type Rgb, type Show, type Vec3 } from '@core/show'
 import { cellInArea, type Area } from '@core/area'
+import { MIN_APPROACH_CM } from '@core/checks'
 import { TAG36H11 } from '@core/apriltag'
 import { css, isLit, readable } from '../lib/color'
 import { batteryLevel, isAlive } from '../state/useLink'
@@ -24,7 +25,6 @@ const MIN_DRONE_PX = 44
 /** A cell narrower than this (px) shows only every second (and below the second one, every third) cell number. */
 const CELL_NUM_PX = 40
 const CELL_NUM_PX_2 = 28
-const CLOSE_CM = 60
 
 /**
  * Tags are the real ones of the mat: tag36h11, the id of a tag is the number of its cell (see core/apriltag.ts): a dark
@@ -95,6 +95,24 @@ interface Track {
   runs: Run[]
 }
 
+function approaches(drones: { n: number; pos: Vec3 }[], actual = false) {
+  const close: { a: Vec3; b: Vec3; d: number; key: string; label?: string }[] = []
+  for (const [i, first] of drones.entries()) {
+    for (let j = i + 1; j < drones.length; j++) {
+      const second = drones[j]
+      const [a, b] = [first.pos, second.pos]
+      const d = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
+      if (d < MIN_APPROACH_CM) {
+        close.push({
+          a, b, d, key: `${actual}-${first.n}-${second.n}`,
+          label: actual ? tr('Дроны {a} и {b}: фактическое расстояние {d} см', { a: first.n, b: second.n, d: Math.round(d) }) : undefined,
+        })
+      }
+    }
+  }
+  return close
+}
+
 /** Cut a path into runs of one LED colour, so the chart shows the light design along the route. */
 function buildRuns(d: Show['drones'][number]): Run[] {
   const runs: Run[] = []
@@ -153,15 +171,11 @@ export function MatChart({ show, t, selected, onSelect, hoverCell, onHoverCell, 
     return { drone: d, track: tracks[i], pos, idx, led: isLit(ledRgb) ? ledRgb : null, step }
   })
 
-  const close: { a: Vec3; b: Vec3; d: number; key: string }[] = []
-  for (let i = 0; i < state.length; i++) {
-    for (let j = i + 1; j < state.length; j++) {
-      const a = state[i].pos
-      const b = state[j].pos
-      const d = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
-      if (d < CLOSE_CM) close.push({ a, b, d, key: `${i}-${j}` })
-    }
-  }
+  const plannedClose = approaches(state.map(({ drone, pos }) => ({ n: drone.number, pos })))
+  const actualClose = approaches(state.flatMap(({ drone }) => {
+    const live = liveByNumber.get(drone.number)
+    return live ? [{ n: drone.number, pos: [live.x, live.y, live.z] }] : []
+  }), true)
 
   const targets = new Map<number, number>() // drone number -> cell it is flying to now
   const heldCells = new Set<number>() // cells whose number is shown in ink
@@ -185,17 +199,19 @@ export function MatChart({ show, t, selected, onSelect, hoverCell, onHoverCell, 
   const justDragged = useRef(false)
 
   const cellAt = (e: MouseEvent<SVGSVGElement>): number | null => {
+    if (scale <= 0) return null
     const r = e.currentTarget.getBoundingClientRect()
-    const ux = (e.clientX - r.left) / scale + VIEW.x
-    const uy = (e.clientY - r.top) / scale + VIEW.y
-    if (ux < x0 || ux >= x1 || uy < y0 || uy >= y1) return null
-    return Math.floor(ux / 40) + 12 * Math.floor((SHEET - uy) / 40)
+    const col = Math.floor((e.clientX - r.left - MARGIN.left) / cellPx)
+    const rowFromTop = Math.floor((e.clientY - r.top - MARGIN.top) / cellPx)
+    if (col < 0 || col >= area.cols || rowFromTop < 0 || rowFromTop >= area.rows) return null
+    const row = area.row0 + area.rows - 1 - rowFromTop
+    return area.col0 + col + 12 * row
   }
 
   const cellRect = (cell: number) => {
     const col = cell % 12
     const row = Math.floor(cell / 12)
-    return { x: 40 * col, y: SHEET - 40 * (row + 1), w: 40, h: 40 }
+    return { x: 40 * col, y: SHEET - 40 * (row + 1), width: 40, height: 40 }
   }
 
   const colLines = Array.from({ length: area.cols + 1 }, (_, k) => area.col0 + k)
@@ -223,7 +239,7 @@ export function MatChart({ show, t, selected, onSelect, hoverCell, onHoverCell, 
       height={svgH}
       viewBox={`${VIEW.x} ${VIEW.y} ${VIEW.w} ${VIEW.h}`}
       role="img"
-      aria-label={tr('Коврик 12 на 12 клеток сверху: дроны, их пути и цели')}
+      aria-label={[tr('Коврик 12 на 12 клеток сверху: дроны, их пути и цели'), ...actualClose.map((p) => p.label)].join('. ')}
       onMouseMove={(e) => {
         const c = cellAt(e)
         onHoverCell(c)
@@ -363,7 +379,7 @@ export function MatChart({ show, t, selected, onSelect, hoverCell, onHoverCell, 
       )}
 
       {/* too close */}
-      {close.map(({ a, b, d, key }) => (
+      {[...plannedClose, ...actualClose].map(({ a, b, d, key, label }) => (
         <circle
           key={key}
           cx={X((a[0] + b[0]) / 2)}
@@ -371,8 +387,10 @@ export function MatChart({ show, t, selected, onSelect, hoverCell, onHoverCell, 
           r={d / 2 + (DRONE_WIDTH_CM / 2) * droneK + 4}
           fill="none"
           stroke="var(--danger)"
-          strokeWidth={px(2)}
-        />
+          strokeWidth={px(label ? 3 : 2)}
+        >
+          {label && <title>{label}</title>}
+        </circle>
       ))}
 
       {/* drones: the plan (ghost, dimmer still when a live drone flies it) and, when one is assigned and has a fix, the real position too */}

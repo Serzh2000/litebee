@@ -5,6 +5,7 @@
  */
 export interface Section {
   number: number
+  variable: string
   text: string
   /** the 1-based line of the file on which the section starts */
   line: number
@@ -17,7 +18,7 @@ export interface Sections {
   sections: Section[]
 }
 
-const DRONE = /^[A-Za-z_]\w*\s*=\s*show\.drone\(\s*(\d+)\s*\)\s*(#.*)?$/
+const DRONE = /^([A-Za-z_]\w*)\s*=\s*show\.drone\(\s*(\d+)\s*\)\s*(#.*)?$/
 
 /** Lines with their line ends, so that joining them gives the text back. */
 const lines = (text: string) => text.match(/[^\n]*\n|[^\n]+$/g) ?? []
@@ -28,10 +29,10 @@ const lines = (text: string) => text.match(/[^\n]*\n|[^\n]+$/g) ?? []
  */
 export function splitDrones(source: string): Sections | null {
   const all = lines(source)
-  const starts: { index: number; number: number }[] = []
+  const starts: { index: number; number: number; variable: string }[] = []
   all.forEach((l, i) => {
     const m = DRONE.exec(l.replace(/\r?\n$/, ''))
-    if (m) starts.push({ index: i, number: Number(m[1]) })
+    if (m) starts.push({ index: i, variable: m[1], number: Number(m[2]) })
   })
   const calls = (source.match(/show\.drone\(/g) ?? []).length
   if (starts.length === 0 || starts.length !== calls) return null
@@ -46,14 +47,18 @@ export function splitDrones(source: string): Sections | null {
   })
   const sections = starts.map((s, k): Section => {
     const end = k + 1 < starts.length ? from[k + 1] : all.length
-    return { number: s.number, text: all.slice(from[k], end).join(''), line: from[k] + 1, lines: end - from[k] }
+    return { number: s.number, variable: s.variable, text: all.slice(from[k], end).join(''), line: from[k] + 1, lines: end - from[k] }
   })
   return { head: all.slice(0, from[0]).join(''), sections }
 }
 
 /** The file again, with the text of one section replaced. */
 export function joinDrones(split: Sections, number: number, text: string): string {
-  return split.head + split.sections.map((s) => (s.number === number ? text : s.text)).join('')
+  return split.head + split.sections.map((s, i) => {
+    if (s.number !== number) return s.text
+    if (!text || text.endsWith('\n') || i === split.sections.length - 1) return text
+    return text + (s.text.endsWith('\r\n') && !text.endsWith('\r') ? '\r\n' : '\n')
+  }).join('')
 }
 
 /** The section that holds a 1-based line of the file, or null for a line of the head. */

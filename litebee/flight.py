@@ -3,9 +3,8 @@
 Port of the flow in drone_hop.py / drone_color.py. Nothing here starts motors
 unless `arm=True` / `go=True` is passed explicitly.
 
-Emergency landing (all_autoLand) is sent on any error, on abort (Event or the
-LAND_NOW flag file), and when the drone's connection drops. After a start it is
-also sent once more as an idempotent safety net.
+The flight sends emergency landing (all_autoLand) after its own start, including
+on errors, abort and connection loss.
 """
 import os
 import threading
@@ -16,14 +15,14 @@ from typing import Callable, Optional
 from . import protocol as proto
 from .link import DroneConn, Link
 from .mission import Mission
-from .safety import MIN_VOLTS, SafetyError, check_land_flag, check_position, preflight
+from .safety import MIN_VOLTS, SafetyError, check_battery, check_land_flag, check_position, preflight, validate_min_volts
 
 
 class MissionRejected(Exception):
     """The drone's checksum does not match the mission we sent."""
 
     def __init__(self, expected, got):
-        super().__init__(f"Дрон не принял миссию: ждали контрольную сумму {expected}, получили {got}")
+        super().__init__(f"Дрон не принял миссию: ждали контрольную сумму {expected}, получили {got}. Загрузите миссию ещё раз")
         self.expected, self.got = expected, got
 
 
@@ -33,6 +32,17 @@ class Aborted(Exception):
 
 class ConnectionLost(Exception):
     pass
+
+
+class _MissionRunning(SafetyError):
+    pass
+
+
+class _TelemetryUnavailable(ConnectionLost):
+    pass
+
+
+TELEMETRY_MAX_AGE_S = 3.0
 
 
 @dataclass
@@ -54,6 +64,15 @@ def _wait_telemetry(conn: DroneConn, timing: Timing):
     while t is None and time.time() < end:
         time.sleep(0.05)
         t = conn.snapshot()
+
+
+def _idle_telemetry(conn: DroneConn, action: str):
+    last_rx = conn.last_rx
+    t = conn.snapshot()
+    if conn.lost or t is None or time.time() - last_rx > TELEMETRY_MAX_AGE_S:
+        raise _TelemetryUnavailable(f"Дрон {conn.ip}: нет свежей телеметрии, {action}")
+    if t.running == 1:
+        raise _MissionRunning(f"Дрон {conn.ip} выполняет миссию, {action}")
     return t
 
 
@@ -61,15 +80,28 @@ def upload_mission(conn: DroneConn, mission: Mission, timing: Timing = Timing(),
                    log: Callable[[str], None] = lambda m: None) -> int:
     """Clear, send all steps and verify the checksum. Returns the checksum the drone reports.
     Raises MissionRejected on a mismatch. Does not start anything."""
+    _idle_telemetry(conn, "загрузка недоступна")
+    frames = mission.frames()
     conn.send(proto.clear_mission_frame())  # clear any old mission
     time.sleep(timing.after_clear)
-    for f in mission.frames():
+    for i, f in enumerate(frames):
         conn.send(f)
-        time.sleep(timing.between_steps)
-    time.sleep(timing.after_upload)
-    t = conn.snapshot()
-    got = t.checksum if t else None
+        if i + 1 < len(frames):
+            time.sleep(timing.between_steps)
+    after_write = conn.telemetry_count
     expected = mission.checksum
+    deadline = time.monotonic() + timing.after_upload
+    got = None
+    while not conn.lost:
+        t = conn.snapshot(after=after_write)
+        if t is not None:
+            got = t.checksum
+            if got == expected:
+                break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(timing.poll, remaining))
     log(f"Контрольная сумма дрона {got}, ждали {expected}: {'совпала' if got == expected else 'НЕ совпала'}")
     if got != expected:
         raise MissionRejected(expected, got)
@@ -77,17 +109,26 @@ def upload_mission(conn: DroneConn, mission: Mission, timing: Timing = Timing(),
 
 
 def start_mission(link: Link, conn: DroneConn, mission: Mission, *, arm: bool,
+                  min_volts: float = MIN_VOLTS, abort: Optional[threading.Event] = None,
                   log: Callable[[str], None] = lambda m: None) -> int:
     """Send the start frame. Refuses unless arm=True and (for flying missions) the
     drone's IP is whitelisted. Returns the start tick."""
+    validate_min_volts(min_volts)
     if not arm:
         raise SafetyError("Дрон не взведён, старт отменён")
     if mission.can_fly and (not link.whitelist or conn.ip not in link.whitelist):
         raise SafetyError(f"IP {conn.ip} не в белом списке, старт отменён")
-    t = conn.snapshot()
+    t = _idle_telemetry(conn, "старт отменён")
+    if t.checksum != mission.checksum:
+        raise MissionRejected(mission.checksum, t.checksum)
     if mission.can_fly:
+        check_battery(t.battery_v, min_volts)
         check_position(mission, t)      # cell moves: a position fix near the first cell, checked again at start
-    tick = proto.start_tick(t.clock if t else 0, link.tick)
+    tick = proto.start_tick(t.clock, link.tick)
+    if abort is not None and abort.is_set():
+        raise Aborted("Прервано оператором")
+    if link.get(conn.ip) is not conn or conn.lost:
+        raise ConnectionLost(f"Дрон {conn.ip} потерял связь перед стартом")
     conn.send(proto.start_frame(tick))
     log(f"Старт отправлен (t={tick})")
     return tick
@@ -105,6 +146,8 @@ def watch_mission(conn: DroneConn, mission: Mission, *, abort: Optional[threadin
         if (abort is not None and abort.is_set()) or (land_flag and os.path.exists(land_flag)):
             raise Aborted("Прервано оператором")
         t = conn.snapshot()
+        if time.time() - conn.last_rx > TELEMETRY_MAX_AGE_S:
+            raise ConnectionLost(f"Дрон {conn.ip}: поток телеметрии остановился")
         if t:
             state = (t.running, t.z, t.battery_v)
             if state != last:
@@ -135,7 +178,7 @@ def run_mission(link: Link, ip: str, mission: Mission, *, go: bool = False,
 
     Without go=True the mission is only uploaded and verified. For LED-only
     missions `hold` is how long to watch before sending the stop frame.
-    Any failure after the drone is connected sends the emergency land frame.
+    A refusal from the telemetry guard leaves the drone's current mission alone.
     """
     result = FlightResult()
     conn = link.get(ip)
@@ -143,9 +186,10 @@ def run_mission(link: Link, ip: str, mission: Mission, *, go: bool = False,
         raise ConnectionLost(f"Дрон {ip} не подключён")
     started = False
     try:
-        t = _wait_telemetry(conn, timing)
-        log(f"Телеметрия: {t.as_dict() if t else None}")
-        preflight(mission, ip=ip, whitelist=link.whitelist, volts=t.battery_v if t else None,
+        _wait_telemetry(conn, timing)
+        t = _idle_telemetry(conn, "загрузка недоступна")
+        log(f"Телеметрия: {t.as_dict()}")
+        preflight(mission, ip=ip, whitelist=link.whitelist, volts=t.battery_v,
                   min_volts=min_volts, max_height_cm=max_height_cm, telemetry=t)
         result.checksum = upload_mission(conn, mission, timing, log)
         result.uploaded = True
@@ -154,8 +198,9 @@ def run_mission(link: Link, ip: str, mission: Mission, *, go: bool = False,
             log("Миссия загружена и проверена, моторы НЕ запущены (нет --go)")
             return result
         check_land_flag(land_flag)
-        start_mission(link, conn, mission, arm=True, log=log)
+        tick = start_mission(link, conn, mission, arm=True, min_volts=min_volts, abort=abort)
         started = result.started = True
+        log(f"Старт отправлен (t={tick})")
         if mission.can_fly:
             result.outcome = watch_mission(conn, mission, abort=abort, land_flag=land_flag,
                                            timing=timing, log=log)
@@ -166,17 +211,9 @@ def run_mission(link: Link, ip: str, mission: Mission, *, go: bool = False,
             log("Стоп отправлен")
             result.outcome = "finished"
         return result
-    except BaseException as e:  # includes KeyboardInterrupt: land first, re-raise after
-        log(f"Ошибка: {e!r}. Отправляю аварийную посадку")
-        link.emergency_land(ip)
-        raise
     finally:
         if started:
-            for _ in range(3):  # idempotent safety net: land (no-op if already on the ground)
-                try:
-                    conn.send(proto.ALL_AUTOLAND)
-                except OSError:
-                    break
-                time.sleep(0.1)
-            log("all_autoLand отправлен как страховка")
+            sent = link.land_participant(conn)
+            log("all_autoLand отправлен как страховка" if sent else
+                "Посадка ожидает восстановления связи с дроном")
             time.sleep(timing.land_wait)

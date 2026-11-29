@@ -3,6 +3,8 @@ import json
 import os
 import sys
 import zipfile
+from itertools import combinations
+from math import ceil, dist
 
 import pytest
 
@@ -34,19 +36,24 @@ def test_real_shows_have_ten_drones(path):
 
 
 @pytest.mark.parametrize("path", SHOWS, ids=os.path.basename)
-def test_simulation_matches_original_litebee_show(path):
-    """The port must give the same closest approaches as the original module."""
-    sys.path.insert(0, ROOT)
-    try:
-        import litebee_show
-    except ImportError:
-        pytest.skip("original litebee_show.py not present")
-    src = open(path, encoding="utf-8").read()
-    ns = {"__name__": "x"}
-    exec(compile(src, path, "exec"), ns)       # imports the ORIGINAL litebee_show
-    assert isinstance(ns["show"], litebee_show.Show)
-    new = load_show(path)
-    assert new.closest_approaches() == ns["show"].closest_approaches()
+def test_exact_approaches_agree_with_fine_sampling(path):
+    show = load_show(path, timeout=None)
+    pairs = list(combinations(sorted(show.drones), 2))
+    paths = show.paths()
+    samples = ceil(show.duration / 0.01)
+    period = show.duration / samples
+    sampled = dict.fromkeys(pairs, float("inf"))
+    for i in range(samples + 1):
+        positions = show.positions_at(i * period, paths)
+        for a, b in pairs:
+            sampled[a, b] = min(sampled[a, b], dist(positions[a], positions[b]))
+    speeds = {n: max((dist(p0, p1) / (t1 - t0) for t0, t1, p0, p1, *_ in route if t1 > t0), default=0)
+              for n, route in paths.items()}
+    exact = show.closest_approaches(top=len(pairs))
+    assert sorted((a, b) for _, _, a, b in exact) == pairs
+    for distance, t, a, b in exact:
+        assert 0 <= t <= show.duration
+        assert sampled[a, b] - (speeds[a] + speeds[b]) * period - 1e-9 <= distance <= sampled[a, b] + 1e-9
 
 
 def test_loader_errors():
@@ -151,19 +158,33 @@ def make_lbg(path):
         z.writestr("project.json", json.dumps(project))
 
 
-def test_lbg_matches_original_converter(tmp_path):
+def test_lbg_matches_expected_python_source(tmp_path):
+    from lbg_to_py import convert
+
     src = str(tmp_path / "FM10 sets-Test.lbg")
     make_lbg(src)
-    mine = lbg_to_source(src, import_line="from litebee_show import Show")
-    assert "d = show.drone(3)" in mine and "show = Show('Test')" in mine
-    sys.path.insert(0, ROOT)
-    try:
-        import lbg_to_py
-    except ImportError:
-        pytest.skip("original lbg_to_py.py not present")
-    dst = str(tmp_path / "orig.py")
-    lbg_to_py.convert(src, dst)
-    assert mine == open(dst, encoding="utf-8").read()
+    expected = """from litebee_show import Show
+
+show = Show('Test')
+
+d = show.drone(3)
+d.calibrate(5)
+d.takeoff(100, 5)
+d.rgb('green')
+for _ in range(2):
+    d.set_z(120, 2.5)
+    d.code(25, 4)
+d.circle(2, 66, 77, 13, 'cw')
+d.code_z(85, 130, 2)
+d.land()
+
+if __name__ == '__main__':
+    print(show.report())
+"""
+    assert lbg_to_source(src, import_line="from litebee_show import Show") == expected
+    dst = tmp_path / "converted.py"
+    convert(src, dst)
+    assert dst.read_text(encoding="utf-8") == expected
 
 
 def test_lbg_show_equals_source_show(tmp_path):
@@ -175,6 +196,74 @@ def test_lbg_show_equals_source_show(tmp_path):
     assert [(s.kind, s.seconds, s.args) for s in d1.steps] == [(s.kind, s.seconds, s.args) for s in d2.steps]
     assert len(d1.steps) == 3 + 2 * 2 + 3     # calibrate, takeoff, rgb, 2x(setZ, code), circle, codeZ, land
     assert load_show(src).name == "Test"
+
+
+def change_lbg(path, change):
+    make_lbg(path)
+    with zipfile.ZipFile(path) as z:
+        project = json.loads(z.read("project.json"))
+    change(project["targets"][1])
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("project.json", json.dumps(project))
+
+
+def test_lbg_imports_code_s_and_circle_z(tmp_path):
+    import lbg_to_py
+
+    src = tmp_path / "motion.lbg"
+
+    def change(sprite):
+        blocks = sprite["blocks"]
+        blocks["s2"].update(opcode=P + "codeS", next="alt",
+                            inputs={"CODES": [1, [10, "25 26"]], "TIME": _num(4)})
+        blocks["alt"] = {"opcode": P + "circleZ", "fields": {"ROTATE": ["ccw", None]},
+                         "inputs": {"CODE1": _num(26), "CODE2": _num(28), "Z": _num(150), "TIME": _num(3)}}
+
+    change_lbg(src, change)
+    converted = tmp_path / "converted.py"
+    lbg_to_py.convert(str(src), converted)
+    for show in (lbg_to_show(src), load_show_source(lbg_to_source(src)), load_show(converted)):
+        steps = show.drones[3].steps
+        assert [s.args["cell"] for s in steps if s.kind == "code"] == [25, 26, 25, 26]
+        assert [s.seconds for s in steps if s.kind == "code"] == [2, 2, 2, 2]
+        assert [s.args for s in steps if s.kind == "circle_z"] == [
+            {"cell1": 26, "cell2": 28, "dz": 30, "rotate": "ccw"},
+        ] * 2
+
+
+def test_masterclass_solution_uses_the_package_dsl():
+    import subprocess
+
+    script = "docs/masterclass/reshenie.py"
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (ROOT, os.environ.get("PYTHONPATH"))))}
+    direct = subprocess.run([sys.executable, script], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert direct.returncode == 0, direct.stderr
+    run = subprocess.run([sys.executable, "-c", f"import runpy; print(len(runpy.run_path({script!r}, run_name='__main__')['show'].drones))"],
+                         cwd=ROOT, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == "4"
+
+
+def test_lbg_rejects_unknown_flight_block(tmp_path):
+    from litebee.lbg import LbgError
+
+    src = tmp_path / "unknown.lbg"
+    change_lbg(src, lambda sprite: sprite["blocks"]["b6"].update(opcode=P + "unknownMove"))
+    with pytest.raises(LbgError, match="unknownMove"):
+        lbg_to_show(src)
+
+
+def test_lbg_prefers_flight_number_to_sprite_name(tmp_path):
+    src = tmp_path / "named.lbg"
+    change_lbg(src, lambda sprite: sprite.update(name="Синий"))
+    assert list(lbg_to_show(src).drones) == [3]
+
+
+def test_lbg_normalizes_decimal_repeat_for_source(tmp_path):
+    src = tmp_path / "repeat.lbg"
+    change_lbg(src, lambda sprite: sprite["blocks"]["b4"]["inputs"].update(TIMES=_num("2.0")))
+    assert "range(2)" in lbg_to_source(src)
+    assert len(load_show_source(lbg_to_source(src)).drones[3].steps) == len(lbg_to_show(src).drones[3].steps)
 
 
 def test_lbg_rejects_code_injection(tmp_path):
