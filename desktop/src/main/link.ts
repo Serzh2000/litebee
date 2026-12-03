@@ -242,6 +242,10 @@ export class Link {
     return this.launchParticipants.size > 0 || this.landings.size > 0 || this.pendingLand.size > 0
   }
 
+  hasActiveOperation(): boolean {
+    return this.armed || this.flying || this.hasLandingWork() || [...this.conns.values()].some((c) => c.uploading)
+  }
+
   async settleLandings(): Promise<void> {
     this.abort = true
     this.armedIps = []

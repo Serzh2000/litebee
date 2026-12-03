@@ -2,7 +2,7 @@
  * The markers of the mat: tag36h11 of the AprilTag family, the id of a marker is the number of its cell (0..143).
  * Each string is the 6 x 6 field of the tag in rows from the top, 1 is a light module and 0 a dark one; the dark
  * one-module border is not stored. Made with OpenCV (DICT_APRILTAG_36h11) and checked against id 0 of
- * apriltag_36h11_id0_A4.png in the root of the repository.
+ * print_tags/apriltag_36h11_id0_reference_A4.png.
  */
 export const TAG36H11: string[] = [
   '001000011010000101000110101110101011',

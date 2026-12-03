@@ -37,6 +37,15 @@
 | [PROTOCOL_STEPS.md](PROTOCOL_STEPS.md) | Шаги миссии формации (Wi-Fi) |
 | [PROTOCOL_SINGLE.md](PROTOCOL_SINGLE.md) | Одиночный режим, USB-пульт, полёты Wing |
 | [WING_MANUAL_NOTES.md](WING_MANUAL_NOTES.md) | Заметки по инструкции, привязка пульта |
+| [formation_api_raw.txt](formation_api_raw.txt) | Оригинальный справочник команд формации LiteBee Go на китайском |
+| [tools/legacy](../tools/legacy/README.md) | Экспериментальные скрипты и эталонные упаковщики шагов |
+
+## Печатные метки
+
+В [print_tags/](../print_tags/) лежат листы для печати и PDF с метками 13, 37 и 143.
+У id 0 есть два листа с одинаковым рисунком метки и разной раскладкой.
+[Исходный эталон](../print_tags/apriltag_36h11_id0_reference_A4.png) содержит метаданные 300 dpi.
+[Лист генератора](../print_tags/apriltag_36h11_id0_A4.png) рассчитан на печать на A4.
 
 ## Приложение
 

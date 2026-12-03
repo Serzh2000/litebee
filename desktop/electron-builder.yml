@@ -1,5 +1,3 @@
-# Packaging of Litebee IDE as one portable Windows file: double-click, nothing to install.
-# Build locally: npm run dist (from the desktop folder). The release workflow uses this same file.
 appId: org.litebee.ide
 productName: Litebee IDE
 directories:
@@ -10,7 +8,15 @@ files:
 asar: true
 electronLanguages: [en-US, ru]
 win:
-  target: portable
-  signAndEditExecutable: false
+  target:
+    - nsis
+    - portable
+publish:
+  provider: github
+  owner: Serzh2000
+  repo: litebee
+nsis:
+  artifactName: Litebee-IDE-Setup-${version}.exe
+  include: scripts/installer.nsh
 portable:
   artifactName: Litebee-IDE-${version}.exe

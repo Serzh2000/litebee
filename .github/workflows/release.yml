@@ -1,18 +1,23 @@
-name: Release (Windows .exe)
+name: Release (Windows)
 
-# A tag like v0.1.0 builds a single-file portable Litebee-IDE-<version>.exe and attaches it to a GitHub release.
-# "Run workflow" builds the same file without a release and keeps it as an artifact for 14 days.
+# Pushing a version tag publishes both Windows builds and the updater metadata.
+# "Run workflow" keeps the same files as an artifact for 14 days.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: desktop
@@ -21,24 +26,71 @@ jobs:
       - run: git config --global core.autocrlf false
         working-directory: .
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+      - name: Check release version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $version = node -p "require('./package.json').version"
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -cne "v$version") {
+            throw "Tag $env:REF_NAME must match desktop/package.json version v$version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
       - run: npm ci
+      - run: npm run typecheck
       - run: npm test
-      - run: npm run build
-      - name: Package portable exe
-        run: npx --yes electron-builder@26 --win portable --config electron-builder.yml
+      - run: npm run dist
+      - name: Stage Windows release files
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $staging = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'litebee-release')
+          $installer = "Litebee-IDE-Setup-${env:VERSION}.exe"
+          $files = @("Litebee-IDE-${env:VERSION}.exe", $installer, "$installer.blockmap", 'latest.yml')
+          foreach ($file in $files) {
+            $asset = Get-Item -LiteralPath (Join-Path 'release' $file)
+            if ($asset.Length -eq 0) {
+              throw "Release asset $file is empty"
+            }
+            Copy-Item -LiteralPath $asset.FullName -Destination $staging.FullName
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: Litebee-IDE-windows
-          path: desktop/release/*.exe
+          path: ${{ runner.temp }}/litebee-release
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 14
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+
+  publish:
+    needs: windows
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          files: desktop/release/*.exe
-          generate_release_notes: true
+          name: Litebee-IDE-windows
+          path: release-assets
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          # gh keeps the release as a draft until every asset is uploaded.
+          release_flags=()
+          if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" release-assets/* --verify-tag --generate-notes "${release_flags[@]}"

@@ -8,7 +8,7 @@ describe('the markers of the mat', () => {
     for (const t of TAG36H11) expect(t).toMatch(/^[01]{36}$/)
   })
 
-  it('draws id 0 as the printed tag of the repository (apriltag_36h11_id0_A4.png)', () => {
+  it('draws id 0 as in print_tags/apriltag_36h11_id0_reference_A4.png', () => {
     // the data field of the printed tag, rows from the top (1 = light)
     const printed = ['001000', '011010', '000101', '000110', '101110', '101011']
     expect(TAG36H11[0]).toBe(printed.join(''))

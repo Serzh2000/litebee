@@ -4,7 +4,7 @@ Does what LiteBee Go does on connect (announce the PC's IP over UDP, accept the
 drone's TCP connection, send heartbeats) and prints the telemetry the drone
 sends back. It sends no flight or LED commands.
 
-usage: python drone_probe.py --pc 192.168.13.100 --drone 192.168.13.108 --seconds 30
+usage: python -m tools.legacy.drone_probe --pc 192.168.13.100 --drone 192.168.13.108 --seconds 30
 """
 import argparse
 import socket

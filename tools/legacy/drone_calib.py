@@ -3,14 +3,14 @@
 Mission = calibrate (5 s) -> RGB blue (marker, so the checksum is not 0). No takeoff step.
 If z ever rises above 10 cm the emergency landing is sent at once.
 
-usage: python drone_calib.py --pc 192.168.13.100 --drone 192.168.13.108
+usage: python -m tools.legacy.drone_calib --pc 192.168.13.100 --drone 192.168.13.108
 """
 import argparse
 import struct
 import time
 
-import drone_probe as dp
-import drone_hop as hop
+from . import drone_probe as dp
+from . import drone_hop as hop
 
 
 def main():

@@ -1,6 +1,6 @@
 """Upload, verify, start and watch a mission on one drone, with emergency landing.
 
-Port of the flow in drone_hop.py / drone_color.py. Nothing here starts motors
+Port of the flow in tools/legacy/drone_hop.py and tools/legacy/drone_color.py. Nothing here starts motors
 unless `arm=True` / `go=True` is passed explicitly.
 
 The flight sends emergency landing (all_autoLand) after its own start, including

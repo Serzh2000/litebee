@@ -8,15 +8,15 @@ mat coordinates in cm; the step time is the cumulative END time in 0.1 s.
 Without --go the mission is only uploaded and its checksum verified; the motors
 are not started. Only cells within one step of --from are accepted.
 
-usage: python drone_move.py --pc 192.168.13.100 --drone 192.168.13.104 --from-cell 96 --to-cell 97 [--go]
+usage: python -m tools.legacy.drone_move --pc 192.168.13.100 --drone 192.168.13.104 --from-cell 96 --to-cell 97 [--go]
 """
 import argparse
 import os
 import struct
 import time
 
-import drone_probe as dp
-import drone_hop as hop
+from . import drone_probe as dp
+from . import drone_hop as hop
 
 CMD_CALIBRATE, CMD_TAKEOFF, CMD_AUTOLAND, CMD_MOVEXY = 0, 1, 2, 3
 ALLOWED = {CMD_CALIBRATE, CMD_TAKEOFF, CMD_AUTOLAND, CMD_MOVEXY}

@@ -1,6 +1,6 @@
 """LiteBee Wing wire protocol: frames, CRC, frame parser, telemetry decode.
 
-Ported from drone_probe.py / drone_color.py / drone_hop.py. Wire behaviour is
+Ported from drone_probe.py, drone_color.py and drone_hop.py in tools/legacy/. Wire behaviour is
 byte-identical to those scripts (tests compare against them).
 
 Frame: 0xFA + [len, 0, group, id, data...] + CRC-16 (low byte first), where
@@ -110,7 +110,7 @@ ALL_AUTOLAND = frame([9, 0, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0])
 
 
 def start_tick(drone_clock: int, pc_tick: int) -> int:
-    """Start time rule of LiteBee Go, kept exactly as in drone_color/drone_hop:
+    """Start time rule of LiteBee Go, as in tools.legacy.drone_color and tools.legacy.drone_hop:
     from the drone's clock if it reports one, else our own tick counter + 3 s.
     (Live drones report clock 0, so the second branch is the proven one.)"""
     return int(0.1 * (drone_clock + 300)) if drone_clock else pc_tick + 30
@@ -154,7 +154,7 @@ TELEMETRY_GROUP, TELEMETRY_ID = 1, 8
 def decode_telemetry(data: bytes) -> Optional[Telemetry]:
     """Decode the data bytes of a group 1 / id 8 frame (21 bytes on live drones).
 
-    The first two int16 are (y, x), as in drone_probe/drone_hop; then z.
+    The first two int16 are (y, x), as in tools.legacy.drone_probe and tools.legacy.drone_hop; then z.
     """
     if len(data) < 20:
         return None

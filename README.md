@@ -25,9 +25,22 @@ Everything except the explicit link commands works without drones: write a show,
 
 ![Dark theme, the whole mat](docs/images/simulation-dark-en.png)
 
-## Running the app
+## Install and update on Windows
 
-Windows, Node.js 20 or newer.
+Download a Windows build from [GitHub Releases](https://github.com/Serzh2000/litebee/releases/latest).
+
+- **Installer (`Litebee-IDE-Setup-<version>.exe`).** When an update is available, choose **Download update**, then **Restart and install** when it is ready.
+- **Portable (`Litebee-IDE-<version>.exe`).** Run the downloaded file directly. When an update is available, choose **Open release on GitHub** and download the new portable `.exe` to replace your copy. If you use 0.3.6 or an earlier portable release, download the newer version manually.
+
+Starting with 0.3.7, both builds check GitHub when Litebee starts. To check on demand, press `Alt` and choose **Help → Check for updates…**.
+
+To switch from portable to installed, close Litebee and run Setup from the same Windows account. Recent projects and settings use the same profile.
+
+The Windows builds are unsigned, so Windows may show a security warning.
+
+## Running from source
+
+Windows, Node.js 22.12 or newer.
 
 ```bash
 cd desktop
@@ -38,6 +51,13 @@ npm test           # unit tests (they never touch real drones)
 ```
 
 The show code runs in Python (Pyodide) inside the app, so no Python is needed to use it. The tests talk to a fake drone on `127.0.0.1`, never to the real ports 18001, 6000 and 13146.
+
+### Publishing a Windows release
+
+1. In `desktop`, set the version with `npm version <version> --no-git-tag-version` to update `package.json` and `package-lock.json`. On Windows, run `npm ci` and `npm run dist` to build both `.exe` files, the installer's `.blockmap` and `latest.yml` in `desktop/release`.
+2. Commit the version change, create the matching tag `v<version>` on that commit and push it to GitHub. The **Release (Windows)** workflow tests the app, builds the packages and publishes the release once all four files are uploaded.
+
+For a test build, open **Release (Windows)** under **Actions** and select **Run workflow**. The workflow retains its downloadable artifact for 14 days.
 
 ## A show looks like this
 
@@ -75,6 +95,7 @@ Before loading, every drone stands on the cell of its first `d.code(...)`.
 | `tools/` | generators of the gallery, translation and reference exporters |
 | `docs/` | protocol notes ([single drone](docs/PROTOCOL_SINGLE.md), [steps](docs/PROTOCOL_STEPS.md)), [design](docs/DESIGN.md), [manual notes](docs/WING_MANUAL_NOTES.md) |
 | `docs/uchebnik/` | a textbook in Russian (LaTeX, [PDF](docs/uchebnik/uchebnik.pdf)) |
+| [`tools/legacy/`](tools/legacy/README.md) | original protocol scripts and mission-step packers |
 | `PRODUCT.md` | what the product is for and how it must look |
 
 ## Status

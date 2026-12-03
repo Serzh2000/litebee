@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+tests/.pytest-*/
 LAND_NOW
 flight_logs/
 
@@ -12,13 +13,14 @@ desktop/*.log
 desktop/src/renderer/public/pyodide/
 
 # LaTeX build files
-docs/uchebnik/*.aux
-docs/uchebnik/*.log
-docs/uchebnik/*.xdv
-docs/uchebnik/*.fls
-docs/uchebnik/*.fdb_latexmk
-docs/uchebnik/*.toc
-docs/uchebnik/*.out
+docs/**/*.aux
+docs/**/*.log
+docs/**/*.xdv
+docs/**/*.fls
+docs/**/*.fdb_latexmk
+docs/**/*.toc
+docs/**/*.out
+docs/**/*.synctex.gz
 
 # design tool state
 .impeccable/

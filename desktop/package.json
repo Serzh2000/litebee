@@ -1,8 +1,8 @@
 {
   "name": "litebee-desktop",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "private": true,
-  "description": "Litebee IDE: РїСЂРѕРіСЂР°РјРјРёСЂРѕРІР°РЅРёРµ Рё Р·Р°РїСѓСЃРє С€РѕСѓ РґСЂРѕРЅРѕРІ LiteBee Wing",
+  "description": "Litebee IDE: программирование и запуск шоу дронов LiteBee Wing",
   "main": "./out/main/index.js",
   "scripts": {
     "predev": "node scripts/sync-pyodide.mjs",
@@ -12,7 +12,7 @@
     "start": "electron-vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "dist": "npm run build && electron-builder --win portable --config electron-builder.yml"
+    "dist": "npm run build && electron-builder --win --config electron-builder.yml --publish never"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",
@@ -26,24 +26,25 @@
     "@fontsource/ibm-plex-sans": "^5.3.0",
     "@lezer/highlight": "^1.2.5",
     "codemirror": "^6.0.2",
-    "lucide-react": "*",
-    "react": "*",
-    "react-dom": "*",
+    "electron-updater": "6.8.11",
+    "lucide-react": "^1.66.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "three": "^0.170.0"
   },
   "devDependencies": {
-    "@types/node": "*",
-    "@types/react": "*",
-    "@types/react-dom": "*",
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
     "@types/three": "^0.170.0",
-    "@vitejs/plugin-react": "*",
-    "electron": "*",
+    "@vitejs/plugin-react": "^6.1.2",
+    "electron": "^45.2.1",
     "electron-builder": "^26.18.0",
-    "electron-vite": "*",
+    "electron-vite": "^6.0.0",
     "pyodide": "^314.0.7",
-    "typescript": "*",
-    "vite": "*",
-    "vitest": "*"
+    "typescript": "^7.0.2",
+    "vite": "^8.3.5",
+    "vitest": "^5.0.5"
   },
   "author": "Litebee"
 }

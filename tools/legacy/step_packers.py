@@ -20,7 +20,7 @@ Conventions
   * every packer returns `bytes` of length 12 (data) and, where the step has its own time,
     a Step(cmd, dt_ticks, data) with dt_ticks the time the step ADDS to the program clock
 
-Run `python step_packers.py` to execute the self-test and print the worked examples.
+Run `python -X utf8 -m tools.legacy.step_packers` to execute the self-test and print the worked examples.
 """
 import math
 import struct

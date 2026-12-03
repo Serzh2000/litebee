@@ -47,6 +47,7 @@ interface Window {
       allow: (on: boolean) => Promise<LinkState>
       start: (pcIp: string) => Promise<LinkState>
       stop: () => Promise<LinkState>
+      uploadBatch: (active: boolean) => Promise<boolean>
       upload: (args: { ip: string; steps: unknown[]; maxHeightCm: number }) => Promise<{ ok: boolean; message: string }>
       arm: (on: boolean, ips: string[]) => Promise<boolean>
       go: (args: { ips: string[]; maxHeightCm: number }) => Promise<{ ok: boolean; message: string }>

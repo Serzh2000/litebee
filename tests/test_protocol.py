@@ -1,14 +1,12 @@
-import os
 import struct
-import sys
 
 import pytest
 
 from litebee import protocol as p
 from litebee.mission import (CMD_RGB, Mission, MissionStep, hop_mission, rgb_mission, z_data)
 from litebee.safety import SafetyError
+from tools.legacy import drone_color, drone_hop, drone_probe
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REAL_TELEMETRY = bytes.fromhex("00 00 00 00 00 00 4b 00 08 00 7f 00 80 84 1a 55 00 00 00 00 6e")
 
 
@@ -97,22 +95,8 @@ def test_step_time_overflow_rejected():
     assert isinstance(Mission(), Mission)
 
 
-# ---- byte-identity with the original root scripts (read-only imports) ----
-
-@pytest.fixture(scope="module")
-def originals():
-    sys.path.insert(0, ROOT)
-    try:
-        import drone_color
-        import drone_hop
-        import drone_probe
-    except ImportError:
-        pytest.skip("original scripts not present")
-    return drone_probe, drone_color, drone_hop
-
-
-def test_identical_to_original_scripts(originals):
-    dp, dc, dh = originals
+def test_identical_to_original_scripts():
+    dp, dc, dh = drone_probe, drone_color, drone_hop
     assert p.crc16(b"123456789") == dp.crc16(b"123456789")
     assert p.announce_frame("192.168.13.100") == dp.frame([4, 0, 3, 3, 192, 168, 13, 100])
     frames, expected = dc.rgb_mission(255, 0, 0)

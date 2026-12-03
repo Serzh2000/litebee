@@ -1,7 +1,7 @@
 # Шаги миссии LiteBee Go: как приложение упаковывает moveXYZ, circle, circleAlt и остальные
 
 Документ — результат чтения кода установленного LiteBee Go. Дрон не трогали, сетевых портов не открывали.
-Эталонные упаковщики с самотестом: `step_packers.py` в корне проекта (`python -X utf8 step_packers.py`).
+Эталонные упаковщики с самотестом лежат в [`tools/legacy/step_packers.py`](../tools/legacy/step_packers.py). Запуск из корня проекта через `python -X utf8 -m tools.legacy.step_packers`.
 
 ## 0. Что проверено вживую, а что нет
 
@@ -27,7 +27,7 @@
 3. **3D-симулятор** — `resources/formation/3D/Unity_C06_Primer_Data/Managed/Assembly-CSharp.dll`. Его приложение запускает кнопкой
    «демо». Класс `FormationUtility` разбирает те же `cmdSequence/dataSequence/timeSequence` (приложение пишет их в
    `Documents/unity3d.json`). Я дизассемблировал IL через reflection (скрипт `il_dump.ps1` в scratchpad) и перенёс декодер в
-   `sim_decode()` в `step_packers.py`. Это единственный независимый «читатель» байтов, который у нас есть.
+   `sim_decode()` в [`tools/legacy/step_packers.py`](../tools/legacy/step_packers.py). Это единственный независимый «читатель» байтов, который у нас есть.
 
 Что симулятор НЕ даёт: он ничего не знает про прошивку. Для speed/yaw/local360/flip/jump/atti он вообще не читает данные
 (классы `SpeedData`, `YawData`, `Local360Data`, `RollData`, `BounceData`, `AttitudeData` без полей).
@@ -216,7 +216,7 @@ Cmd 51 (`int`): `sendMission` с флагом 1 заменяет cmd *всех* 
 
 Id перечислены в `cmd`, но **ни GUI, ни main-процесс таких шагов не строят**, а симулятор разбирает их как шаги без данных
 (`SpeedData`, `YawData`, `RollData`, `BounceData`, `AttitudeData` — пустые классы). Раскладку 12 байт вывести нельзя.
-Упаковщики `pack_speed/yaw/flip/jump/atti` в `step_packers.py` честно бросают `NotImplementedError`.
+Упаковщики `pack_speed/yaw/flip/jump/atti` в [`tools/legacy/step_packers.py`](../tools/legacy/step_packers.py) честно бросают `NotImplementedError`.
 Источники, которые могли бы помочь: документация прошивки Litebee/Wing (не найдена), перехват трафика другого клиента.
 
 ## 10. Какие шаги нужны двум шоу

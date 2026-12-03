@@ -10,7 +10,7 @@ Emergency landing (all_autoLand) is sent on any error, on Ctrl+C, when the
 drone's connection drops, and when a file named LAND_NOW appears next to this
 script.
 
-usage: python drone_hop.py --pc 192.168.13.100 --drone 192.168.13.109 [--go]
+usage: python -m tools.legacy.drone_hop --pc 192.168.13.100 --drone 192.168.13.109 [--go]
 """
 import argparse
 import os
@@ -19,7 +19,7 @@ import struct
 import threading
 import time
 
-import drone_probe as dp
+from . import drone_probe as dp
 
 CMD_CALIBRATE, CMD_TAKEOFF, CMD_AUTOLAND, CMD_MOVEZ = 0, 1, 2, 5
 ALLOWED = {CMD_CALIBRATE, CMD_TAKEOFF, CMD_AUTOLAND, CMD_MOVEZ}
@@ -168,10 +168,10 @@ def main():
                 print("[hop] LAND_NOW found")
                 break
             s = link.snapshot()
-            state = (s.get("running"), s.get("z"), s.get("volts"), s.get("x"), s.get("y"))
+            state = (s.get("running"), s.get("z"), s.get("volts"))
             if state != last:
                 last = state
-                print(f"[hop] running={state[0]} z={state[1]} volts={state[2]} x={state[3]} y={state[4]}")
+                print(f"[hop] running={state[0]} z={state[1]} volts={state[2]}")
             seen_running |= bool(s.get("running"))
             if seen_running and not s.get("running"):
                 print("[hop] mission finished")

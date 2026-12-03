@@ -10,6 +10,7 @@ import { adapters, Link } from './link'
 import { loadAllowed, saveAllowed } from './allow'
 import { askToLaunch } from './confirmWindow'
 import type { LaunchInfo } from './confirm'
+import { registerUpdates, type UpdateTarget } from './updates'
 
 // The window background is the desk colour, so a slow first paint does not flash white or black.
 const DESK = '#EEF3F6'
@@ -22,6 +23,10 @@ const [SHOT_W, SHOT_H] = (process.env.LITEBEE_SIZE ?? '1440x900').split('x').map
 const QUERY = process.env.LITEBEE_QUERY ?? ''
 const CLOSE_TIMEOUT_MS = 3000
 const projectDialogs = new WeakMap<BrowserWindow, number>()
+const uploadBatches = new Set<Electron.WebContents>()
+let updateTarget: UpdateTarget | undefined
+let restartingForUpdate = false
+let shutdownForUpdateComplete = false
 
 async function projectDialog<T>(win: BrowserWindow | null | undefined, show: () => Promise<T>): Promise<T> {
   if (win) projectDialogs.set(win, (projectDialogs.get(win) ?? 0) + 1)
@@ -67,6 +72,7 @@ function createWindow(): void {
   let askingInMain = false
   let askingAboutLanding = false
   let closeApproved = false
+  let installAfterClose: (() => Promise<boolean>) | undefined
   const resetClose = () => {
     clearTimeout(closeTimer)
     awaitingClose = null
@@ -76,7 +82,45 @@ function createWindow(): void {
     closeApproved = true
     win.close()
   }
+  const restartUnavailable = () => {
+    if (!win.isDestroyed()) {
+      void dialog.showMessageBox(win, {
+        message: tr('Сейчас перезапуск недоступен. Повторите проверку позже.'),
+      }).catch(() => undefined)
+    }
+  }
+  const finishUpdate = async (install: () => Promise<boolean>) => {
+    restartingForUpdate = true
+    let stoppedIp: string | null = null
+    try {
+      win.setEnabled(false)
+      await changingLink
+      if (!rendererReady || win.isDestroyed() || hasDroneWork()) return
+      if (link.allowed) stoppedIp = link.state().pcIp
+      await link.shutdown()
+      if (!await install()) return
+      shutdownForUpdateComplete = true
+    } catch (error) {
+      console.warn('Litebee update restart:', error)
+    } finally {
+      if (!shutdownForUpdateComplete) {
+        restartingForUpdate = false
+        const ip = stoppedIp
+        if (ip) void changeLink(() => link.start(ip)).catch((error) => console.warn('Litebee link:', error))
+        restartUnavailable()
+      }
+      if (!win.isDestroyed()) win.setEnabled(true)
+    }
+    if (shutdownForUpdateComplete) closeNow()
+  }
   const approveClose = () => {
+    if (installAfterClose) {
+      const install = installAfterClose
+      installAfterClose = undefined
+      if (hasDroneWork()) restartUnavailable()
+      else void finishUpdate(install)
+      return
+    }
     if (askingAboutLanding) return
     if (!link.hasLandingWork()) {
       closeNow()
@@ -93,6 +137,12 @@ function createWindow(): void {
       if (awaitingClose !== id) return
       if (projectDialogs.get(win)) {
         waitForClose(id)
+        return
+      }
+      if (installAfterClose) {
+        installAfterClose = undefined
+        resetClose()
+        restartUnavailable()
         return
       }
       askingInMain = true
@@ -117,14 +167,22 @@ function createWindow(): void {
     if (event.sender !== win.webContents || !rendererReady || awaitingClose !== id || askingInMain) return
     resetClose()
     if (approved === true) approveClose()
+    else installAfterClose = undefined
   }
   ipcMain.on('project:close-ready', ready)
   ipcMain.on('project:close-response', response)
-  const resetRenderer = () => { rendererReady = false }
+  const resetRenderer = () => {
+    rendererReady = false
+    uploadBatches.delete(win.webContents)
+  }
   win.webContents.on('did-start-loading', resetRenderer)
   win.webContents.on('render-process-gone', resetRenderer)
   win.on('close', (event) => {
     if (closeApproved) return
+    if (restartingForUpdate) {
+      event.preventDefault()
+      return
+    }
     if (!rendererReady && awaitingClose === null && !askingAboutLanding && !link.hasLandingWork()) return
     event.preventDefault()
     if (awaitingClose !== null || askingAboutLanding) return
@@ -137,11 +195,25 @@ function createWindow(): void {
     waitForClose(id)
     win.webContents.send('project:request-close', id)
   })
+  const contents = win.webContents
   win.once('closed', () => {
+    if (updateTarget?.win === win) updateTarget = undefined
+    uploadBatches.delete(contents)
     resetClose()
     ipcMain.removeListener('project:close-ready', ready)
     ipcMain.removeListener('project:close-response', response)
   })
+
+  updateTarget = {
+    win,
+    restart: (install) => {
+      if (quitting || restartingForUpdate || !rendererReady || awaitingClose !== null || askingAboutLanding ||
+          projectDialogs.get(win) || hasDroneWork()) return false
+      installAfterClose = install
+      win.close()
+      return true
+    },
+  }
 
   // Links in the page open in the system browser, never inside the app window.
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -338,6 +410,7 @@ ipcMain.handle('project:save', async (_e, args: { text: string; path: string | n
 
 // The link to the drones lives here; the page polls its state and asks it to start, stop or land.
 const link = new Link()
+const hasDroneWork = () => uploadBatches.size > 0 || link.hasActiveOperation()
 ipcMain.handle('link:state', () => link.state())
 // Polling the drones is off until the person allows it, and the choice is kept: with several computers on one router, each
 // one that polls announces itself to the drones, so only the computer that flies should do it.
@@ -349,6 +422,7 @@ const allow = (on: boolean) => {
 let changingLink = Promise.resolve()
 let quitting = false
 const changeLink = (change: () => Promise<void>) => {
+  if (restartingForUpdate) return Promise.resolve(link.state())
   const next = changingLink.then(() => quitting ? undefined : change())
   changingLink = next.catch(() => undefined)
   return next.then(() => link.state())
@@ -380,11 +454,19 @@ ipcMain.handle('link:stop', () => changeLink(async () => {
   allow(false)
   await link.shutdown()
 }))
+ipcMain.handle('link:upload-batch', ({ sender }, active: boolean) => {
+  if (sender !== updateTarget?.win.webContents || (active && restartingForUpdate)) return false
+  if (active) uploadBatches.add(sender)
+  else uploadBatches.delete(sender)
+  return true
+})
+const updateInProgress = () => ({ ok: false, message: tr('Идёт установка обновления Litebee IDE.') })
 ipcMain.handle('link:upload', (_e, args: { ip: string; steps: Step[]; maxHeightCm: number }) =>
-  link.upload(args.ip, args.steps, args.maxHeightCm),
+  restartingForUpdate ? updateInProgress() : link.upload(args.ip, args.steps, args.maxHeightCm),
 )
-ipcMain.handle('link:arm', (_e, on: boolean, ips: string[]) => link.arm(on, ips))
+ipcMain.handle('link:arm', (_e, on: boolean, ips: string[]) => (!on || !restartingForUpdate) && link.arm(on, ips))
 ipcMain.handle('link:go', async (_e, args: { ips: string[]; maxHeightCm: number }) => {
+  if (restartingForUpdate) return updateInProgress()
   const parent = BrowserWindow.getFocusedWindow() ?? undefined
   // The last word is a window of its own, outside the page: nothing in the page can answer it.
   const confirm = (info: LaunchInfo) => askToLaunch(parent, info, () => link.emergencyLand())
@@ -416,8 +498,9 @@ async function confirmPendingLandings(parent?: BrowserWindow): Promise<boolean> 
 }
 
 app.on('will-quit', (event) => {
+  if (shutdownForUpdateComplete) return
   event.preventDefault()
-  if (quitting) return
+  if (quitting || restartingForUpdate) return
   quitting = true
   void changingLink.then(async () => {
     if (link.hasLandingWork() && !(await confirmPendingLandings())) {
@@ -451,12 +534,15 @@ app.whenReady().then(() => {
     return new Response('Not found', { status: 404 })
   })
   createWindow()
+  if (!SHOT && app.isPackaged && process.platform === 'win32') {
+    registerUpdates(() => updateTarget, () => restartingForUpdate || hasDroneWork())
+  }
   // Only when the person has allowed polling: then, on the drone network (192.168.13.x), the link starts by itself, as
   // LiteBee Go does; elsewhere the person picks the adapter. Otherwise nothing is sent to the network.
   link.allowed = loadAllowed(allowFile())
   if (link.allowed && !SHOT) void changeLink(startOnDroneNetwork)
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    if (!quitting && BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
 

@@ -4,14 +4,14 @@ LiteBee Go: code = round(x / 40) + 12 * round(y / 40), where y = first int16 and
 int16 of the telemetry. x = y = 0 means the drone has no position fix (not on the mat or the
 fix has not started), not "cell 0".
 
-usage: python drone_where.py --pc 192.168.13.100 [--seconds 10]
+usage: python -m tools.legacy.drone_where --pc 192.168.13.100 [--seconds 10]
 """
 import argparse
 import socket
 import threading
 import time
 
-import drone_probe as dp
+from . import drone_probe as dp
 
 
 def main():

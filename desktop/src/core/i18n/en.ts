@@ -10,6 +10,18 @@ import { EN_REFERENCE } from './en.reference'
 
 const UI: [ru: string, en: string][] = [
   // start window, top bar, menus
+  ['Проверить обновления…', 'Check for updates…'],
+  ['Доступна версия Litebee IDE {version}', 'Litebee IDE {version} is available'],
+  ['Скачать обновление', 'Download update'],
+  ['Открыть выпуск на GitHub', 'Open release on GitHub'],
+  ['Позже', 'Later'],
+  ['У вас последняя версия Litebee IDE.', 'You are using the latest version of Litebee IDE.'],
+  ['Обновление Litebee IDE {version} скачано', 'Litebee IDE {version} is ready to install'],
+  ['Перезапустить и установить', 'Restart and install'],
+  ['Проверьте обновления после завершения работы с дронами.', 'Finish working with the drones before checking for updates.'],
+  ['Сейчас перезапуск недоступен. Повторите проверку позже.', 'Restart is unavailable right now. Check for updates again later.'],
+  ['Идёт установка обновления Litebee IDE.', 'Litebee IDE is installing an update.'],
+  ['Не удалось получить обновление. Проверьте подключение к интернету и попробуйте ещё раз.', 'Could not get the update. Check your internet connection and try again.'],
   ['Начало работы', 'Getting started'],
   ['Шоу для дронов LiteBee Wing: пишите на Python, смотрите на карте, запускайте.', 'Shows for LiteBee Wing drones: write them in Python, watch them on the map, fly them.'],
   ['Новый проект', 'New project'],

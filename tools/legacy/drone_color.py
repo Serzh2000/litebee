@@ -3,7 +3,7 @@
 Sends a mission containing a single RGB step and starts it, as LiteBee Go does
 for a show. The script refuses to build a mission with any other step type.
 
-usage: python drone_color.py --pc 192.168.13.100 --drone 192.168.13.108 --color green
+usage: python -m tools.legacy.drone_color --pc 192.168.13.100 --drone 192.168.13.108 --color green
 """
 import argparse
 import socket
@@ -11,7 +11,7 @@ import struct
 import threading
 import time
 
-import drone_probe as dp
+from . import drone_probe as dp
 
 CMD_RGB = 50  # the only step type this script may send
 COLORS = {"black": (0, 0, 0), "red": (255, 0, 0), "green": (0, 255, 0), "yellow": (255, 255, 0),

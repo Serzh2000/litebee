@@ -394,15 +394,19 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
 
   const load = async () => {
     const context = uploadContext.current
-    if (loadBlock || loading || flying || !window.litebee || !context) return
+    const bridge = window.litebee?.link
+    if (loadBlock || loading || flying || !bridge || !context) return
     setLoading(true)
     setNotice('')
     let done = 0
+    let batchStarted = false
     try {
+      batchStarted = await bridge.uploadBatch(true)
+      if (!batchStarted || uploadContext.current !== context) return
       for (const d of assigned) {
         const role = roles[d.ip]
         const model = show.drones.find((m) => m.number === role)!
-        const r = await window.litebee.link.upload({ ip: d.ip, steps: model.steps, maxHeightCm: context.maxHeight })
+        const r = await bridge.upload({ ip: d.ip, steps: model.steps, maxHeightCm: context.maxHeight })
         if (uploadContext.current !== context) return
         setUploads((u) => ({ ...u, [d.ip]: { ...r, role, revision: context.revision } }))
         if (r.ok) done++
@@ -413,6 +417,7 @@ function Workspace({ project, actions, onSource, note, first, inactive }: Worksp
           : tr('Загружено {a} из {b}: смотрите причины в списке дронов.', { a: done, b: assigned.length }),
       )
     } finally {
+      if (batchStarted) void bridge.uploadBatch(false)
       link.refresh()
       setLoading(false)
     }

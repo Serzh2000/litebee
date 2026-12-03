@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { resolve } from 'node:path'
+import type { UpdateTarget } from '../src/main/updates'
 
 const ipc = vi.hoisted(() => ({
   handlers: new Map<string, (...args: any[]) => any>(),
@@ -11,7 +12,12 @@ const ipc = vi.hoisted(() => ({
   failWrite: false,
   adapters: [] as { name: string; ip: string }[],
   linkStart: vi.fn(),
+  linkStarting: vi.fn<() => Promise<void>>(),
   linkShutdown: vi.fn(),
+  packaged: false,
+  getUpdateTarget: undefined as (() => UpdateTarget | undefined) | undefined,
+  updateBlocked: undefined as (() => boolean) | undefined,
+  exit: vi.fn(),
   flight: { armed: false, flying: false },
   emergency: vi.fn(),
   pending: [] as { ip: string; droneId: string }[],
@@ -33,10 +39,12 @@ vi.mock('electron', async () => {
     static fromWebContents = (contents: unknown) => ipc.windows.find((win) => win.webContents === contents)
     static getFocusedWindow = () => ipc.windows.at(-1)
     isDestroyed = () => false
+    setEnabled = vi.fn()
     loadURL = vi.fn(async () => {})
   }
   const ipcMain = Object.assign(new EventEmitter(), { handle: (name: string, handler: (...args: any[]) => any) => ipc.handlers.set(name, handler) })
-  const app = Object.assign(new EventEmitter(), { whenReady: async () => {}, getPath: () => '' })
+  const app = Object.assign(new EventEmitter(), { whenReady: async () => {}, getPath: () => '', exit: ipc.exit })
+  Object.defineProperty(app, 'isPackaged', { get: () => ipc.packaged })
   return {
     app, BrowserWindow, ipcMain, dialog: { showMessageBox: ipc.showMessageBox, showOpenDialog: ipc.showOpenDialog }, nativeTheme: {},
     net: {}, protocol: { registerSchemesAsPrivileged() {}, handle() {} }, shell: {},
@@ -44,6 +52,13 @@ vi.mock('electron', async () => {
     ipcRenderer: { invoke: async (channel: string, ...args: unknown[]) => ipc.invoke(channel, ...args) },
   }
 })
+
+vi.mock('../src/main/updates', () => ({
+  registerUpdates: (getTarget: () => UpdateTarget | undefined, updateBlocked: () => boolean) => {
+    ipc.getUpdateTarget = getTarget
+    ipc.updateBlocked = updateBlocked
+  },
+}))
 
 vi.mock('../src/main/allow', () => ({ loadAllowed: () => false, saveAllowed() {} }))
 vi.mock('../src/main/link', async (importOriginal) => {
@@ -55,6 +70,7 @@ vi.mock('../src/main/link', async (importOriginal) => {
       async start(ip: string) {
         if (this.currentIp) await this.shutdown()
         ipc.linkStart(ip)
+        await ipc.linkStarting()
         this.currentIp = ip
       }
       async shutdown() { ipc.linkShutdown(); this.currentIp = null; await super.shutdown() }
@@ -62,6 +78,7 @@ vi.mock('../src/main/link', async (importOriginal) => {
       emergencyLand() { ipc.emergency(); return 1 }
       pendingLandings() { return ipc.pending }
       hasLandingWork() { return Boolean(ipc.pending.length) }
+      hasActiveOperation() { return ipc.flight.armed || ipc.flight.flying || super.hasActiveOperation() }
     },
   }
 })
@@ -112,6 +129,9 @@ beforeEach(() => {
   ipc.pending = []
   ipc.linkStart.mockClear()
   ipc.linkShutdown.mockClear()
+  ipc.packaged = false
+  ipc.getUpdateTarget = undefined
+  ipc.exit.mockClear()
   ipc.flight = { armed: false, flying: false }
   ipc.emergency.mockClear()
 })
@@ -296,6 +316,127 @@ it('20 waits for the renderer before closing the main window', async () => {
   win.close()
   ipcMain.emit('project:close-response', sender, 2, true)
   expect(win.close).toHaveBeenCalledTimes(3)
+})
+
+it('installs an update only after the project approves close and the link shuts down', async () => {
+  ipc.packaged = true
+  vi.stubGlobal('process', Object.create(process, { platform: { value: 'win32' } }))
+  await import('../src/main/index')
+  const { app, ipcMain } = await import('electron')
+  const target = ipc.getUpdateTarget!()!
+  const sender = { sender: target.win.webContents }
+  const install = vi.fn(async () => {
+    expect(ipc.linkShutdown).toHaveBeenCalledOnce()
+    expect(ipc.getUpdateTarget!()).toBe(target)
+    return true
+  })
+  ipcMain.emit('project:close-ready', sender, true)
+
+  ipc.flight.armed = true
+  expect(target.restart(install)).toBe(false)
+  ipc.flight.armed = false
+  expect(target.restart(install)).toBe(true)
+  ipcMain.emit('project:close-response', sender, 1, false)
+  expect(ipc.getUpdateTarget!()).toBe(target)
+  expect(install).not.toHaveBeenCalled()
+
+  expect(target.restart(install)).toBe(true)
+  ipcMain.emit('project:close-response', sender, 2, true)
+  expect(install).not.toHaveBeenCalled()
+  await vi.waitFor(() => expect(ipc.getUpdateTarget!()).toBeUndefined())
+  expect(install).toHaveBeenCalledOnce()
+  expect(ipc.exit).not.toHaveBeenCalled()
+  const updaterQuit = { preventDefault: vi.fn() }
+  app.emit('will-quit', updaterQuit)
+  expect(updaterQuit.preventDefault).not.toHaveBeenCalled()
+})
+
+it('keeps the original project open if a pending link change starts drone work', async () => {
+  ipc.packaged = true
+  vi.stubGlobal('process', Object.create(process, { platform: { value: 'win32' } }))
+  ipc.showMessageBox.mockResolvedValue({ response: 0 })
+  let finishStarting!: () => void
+  ipc.linkStarting.mockImplementationOnce(async () => {
+    await new Promise<void>((resolve) => { finishStarting = resolve })
+    ipc.flight.armed = true
+  })
+  await import('../src/main/index')
+  const { ipcMain } = await import('electron')
+  const target = ipc.getUpdateTarget!()!
+  const sender = { sender: target.win.webContents }
+  const install = vi.fn(async () => true)
+  ipcMain.emit('project:close-ready', sender, true)
+  const wifi = { name: 'Drone Wi-Fi', ip: '192.168.13.100' }
+  ipc.adapters = [wifi]
+  const starting = ipc.handlers.get('link:start')!({}, wifi.ip)
+  await vi.waitFor(() => expect(ipc.linkStart).toHaveBeenCalledWith(wifi.ip))
+
+  expect(target.restart(install)).toBe(true)
+  ipcMain.emit('project:close-response', sender, 1, true)
+  finishStarting()
+  await starting
+  expect(ipc.getUpdateTarget!()).toBe(target)
+  expect(install).not.toHaveBeenCalled()
+  expect(ipc.linkShutdown).not.toHaveBeenCalled()
+
+  ipc.flight.armed = false
+  await vi.waitFor(() => expect(target.restart(install)).toBe(true))
+  ipcMain.emit('project:close-response', sender, 2, false)
+})
+
+it('keeps the original project open and allows a retry when starting the installer fails', async () => {
+  ipc.packaged = true
+  vi.stubGlobal('process', Object.create(process, { platform: { value: 'win32' } }))
+  ipc.showMessageBox.mockResolvedValue({ response: 0 })
+  await import('../src/main/index')
+  const { app, ipcMain } = await import('electron')
+  const target = ipc.getUpdateTarget!()!
+  const sender = { sender: target.win.webContents }
+  const install = vi.fn(async () => false)
+  ipcMain.emit('project:close-ready', sender, true)
+
+  expect(target.restart(install)).toBe(true)
+  ipcMain.emit('project:close-response', sender, 1, true)
+  await vi.waitFor(() => expect(target.win.setEnabled).toHaveBeenLastCalledWith(true))
+  expect(install).toHaveBeenCalledOnce()
+  expect(ipc.getUpdateTarget!()).toBe(target)
+  expect(ipc.exit).not.toHaveBeenCalled()
+
+  expect(target.restart(install)).toBe(true)
+  ipcMain.emit('project:close-response', sender, 2, false)
+  expect(install).toHaveBeenCalledOnce()
+
+  target.win.close()
+  ipcMain.emit('project:close-response', sender, 3, true)
+  app.emit('will-quit', { preventDefault: vi.fn() })
+  await vi.waitFor(() => expect(ipc.exit).toHaveBeenCalledWith(0))
+  expect(install).toHaveBeenCalledOnce()
+})
+
+it('blocks restart between drone uploads until the batch finishes or the renderer is lost', async () => {
+  ipc.packaged = true
+  vi.stubGlobal('process', Object.create(process, { platform: { value: 'win32' } }))
+  await import('../src/main/index')
+  const { ipcMain } = await import('electron')
+  const target = ipc.getUpdateTarget!()!
+  const sender = { sender: target.win.webContents }
+  const install = vi.fn(async () => true)
+  ipcMain.emit('project:close-ready', sender, true)
+  const batch = ipc.handlers.get('link:upload-batch')!
+
+  expect(await batch(sender, true)).toBe(true)
+  expect(ipc.updateBlocked!()).toBe(true)
+  expect(target.restart(install)).toBe(false)
+  expect(await batch(sender, false)).toBe(true)
+  expect(ipc.updateBlocked!()).toBe(false)
+
+  expect(await batch(sender, true)).toBe(true)
+  target.win.webContents.emit('render-process-gone')
+  expect(ipc.updateBlocked!()).toBe(false)
+  ipcMain.emit('project:close-ready', sender, true)
+  expect(target.restart(install)).toBe(true)
+  ipcMain.emit('project:close-response', sender, 1, false)
+  expect(install).not.toHaveBeenCalled()
 })
 
 it('17 asks in the main process when a ready renderer stops answering close requests', async () => {

@@ -1,4 +1,4 @@
-"""Печатные листы A4 с меткой tag36h11 заданного номера (как apriltag_36h11_id0_A4.png).
+"""Печатные листы A4 с меткой tag36h11 заданного номера (как print_tags/apriltag_36h11_id0_A4.png).
 
 Использование: python -I tools/gen_apriltag_print.py <выходная папка> <id> [<id> ...]
 Нужен opencv-python (модуль aruco). Для каждого номера создаётся файл apriltag_36h11_id<N>_A4.png, 300 dpi, A4.

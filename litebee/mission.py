@@ -207,12 +207,12 @@ def rgb_data(r, g, b) -> bytes:
 
 
 def rgb_mission(r, g, b) -> Mission:
-    """The single-RGB-step mission of drone_color.py (checksum 50)."""
+    """The single-RGB-step mission of tools/legacy/drone_color.py (checksum 50)."""
     return Mission([MissionStep(CMD_RGB, 0, rgb_data(r, g, b))])
 
 
 def hop_mission(height_cm, hover_s, calibrate_s=5, takeoff_s=5, max_height_cm=None) -> Mission:
-    """calibrate -> takeOff -> moveZ (hover) -> autoLand, as drone_hop.py.
+    """calibrate -> takeOff -> moveZ (hover) -> autoLand, as in tools/legacy/drone_hop.py.
 
     `max_height_cm` is the active height limit (default 150, never above the 200 cm ceiling)."""
     limit = resolve_max_height(max_height_cm)

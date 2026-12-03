@@ -23,8 +23,8 @@ describe('mission', () => {
   const step = (kind: string, seconds: number, args: Record<string, unknown>): Step => ({ kind, seconds, args, line: 1 }) as Step
   const hex = (b: Uint8Array) => Buffer.from(b).toString('hex')
 
-  it('packs circle and code_z as step_packers.py (the packers of LiteBee Go) does', () => {
-    // values printed by step_packers.step_circle / step_move_xyz_cell
+  it('packs circle and code_z as tools/legacy/step_packers.py does', () => {
+    // values printed by tools.legacy.step_packers.step_circle / step_move_xyz_cell
     const [c1] = compileDrone([step('circle', 13, { count: 2, cell1: 66, cell2: 77, rotate: 'cw' })])
     expect([c1.cmd, c1.tEnd, hex(c1.data)]).toEqual([12, 260, 'dc00dc008200020000000000']) // lasts count x TIME
     const [c2] = compileDrone([step('circle', 2.5, { count: 3, cell1: 66, cell2: 77, rotate: 'ccw' })])

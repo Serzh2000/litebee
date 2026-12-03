@@ -8,7 +8,7 @@ Model assumptions (they are guesses, not measured):
   * the start position is not in the project files; a drone is assumed to
     begin under its first target cell, on the ground;
   * landing takes LAND_SECONDS (3 s) in the simulation (in an uploaded mission
-    the autoLand step adds no time, as in drone_hop.py);
+    the autoLand step adds no time, as in tools/legacy/drone_hop.py);
   * circle: the centre is the midpoint of the two cells, `count` is in half
     turns, and which way "cw" turns on the mat is a guess;
   * every move is a straight line at constant speed.

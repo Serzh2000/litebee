@@ -48,6 +48,7 @@ contextBridge.exposeInMainWorld('litebee', {
     allow: (on: boolean) => ipcRenderer.invoke('link:allow', on),
     start: (pcIp: string) => ipcRenderer.invoke('link:start', pcIp),
     stop: () => ipcRenderer.invoke('link:stop'),
+    uploadBatch: (active: boolean) => ipcRenderer.invoke('link:upload-batch', active),
     upload: (args: unknown) => ipcRenderer.invoke('link:upload', args),
     arm: (on: boolean, ips: string[]) => ipcRenderer.invoke('link:arm', on, ips),
     go: (args: { ips: string[]; maxHeightCm: number }) => ipcRenderer.invoke('link:go', args),

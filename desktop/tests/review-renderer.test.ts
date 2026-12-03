@@ -655,7 +655,8 @@ it('06 keeps the start disabled when an armed member falls silent', async () => 
     outcomes: {}, drones: [drone(a, 13, 40), drone(b, 15, 120)],
   }
   const link = {
-    adapters: vi.fn().mockResolvedValue([]), state: vi.fn(async () => ({ ...state })),
+    adapters: vi.fn().mockResolvedValue([]), state: vi.fn(async () => structuredClone(state)),
+    uploadBatch: vi.fn().mockResolvedValue(true),
     upload: vi.fn(async ({ ip }: { ip: string }) => { state.loaded.push(ip); return { ok: true, message: 'ok' } }),
     arm: vi.fn(async (on: boolean, ips: string[]) => {
       state.armed = on
@@ -672,6 +673,7 @@ it('06 keeps the start disabled when an armed member falls silent', async () => 
   await vi.advanceTimersByTimeAsync(0)
   top().onStep(1)
   await vi.advanceTimersByTimeAsync(0)
+  expect(link.uploadBatch.mock.calls).toEqual([[true], [false]])
   top().onStep(2)
   await vi.advanceTimersByTimeAsync(0)
   expect(link.arm).toHaveBeenCalledWith(true, [a, b])
